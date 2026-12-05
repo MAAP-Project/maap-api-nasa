@@ -71,38 +71,50 @@ def _org_bucket_product_path(urls):
     return None
 
 
+def workspace_path_for_urls(urls):
+    """
+    Map a product's published URLs to its folder in the user's workspace.
+    :param urls: products_staged urls of one product
+    :return: workspace folder path, or None when the urls do not map to a workspace mount
+    """
+    if not urls:
+        return None
+    org_path = _org_bucket_product_path(urls)
+    if org_path is not None:
+        return org_path
+    # All urls should have the same file path within them
+    product_url = urls[0]
+    jobs_output_folder_names = [settings.WORKSPACE_MOUNT_TRIAGE, settings.AWS_TRIAGE_WORKSPACE_BUCKET_PATH, settings.WORKSPACE_MOUNT_SUCCESSFUL_JOBS]
+    for jobs_output_folder_name in jobs_output_folder_names:
+        index_folder_name = product_url.find("/"+jobs_output_folder_name+"/")
+        if (index_folder_name != -1):
+            product_path = product_url[index_folder_name+1:]
+            # dps_output is in my private bucket which needs to be appended to its file path
+            if (jobs_output_folder_name == settings.WORKSPACE_MOUNT_SUCCESSFUL_JOBS):
+                product_path = settings.WORKSPACE_MOUNT_PRIVATE + "/" + product_path
+            # triaged_job needs to map instead to triaged-jobs
+            elif (jobs_output_folder_name == settings.AWS_TRIAGE_WORKSPACE_BUCKET_PATH):
+                product_path = product_path.replace(settings.AWS_TRIAGE_WORKSPACE_BUCKET_PATH, settings.WORKSPACE_MOUNT_TRIAGE, 1)
+            return product_path
+    return None
+
+
 def add_product_path(mozart_response):
     """
     Adds the product folder path as a key value pair into the mozart_response object 
     :param mozart_response:
-    :return: updated mozart_response with product_folder_path added  
+    :return: updated mozart_response with product_folder_path and workspace_path added
     """
     try:
         products_staged = mozart_response["result"]["job"]["job_info"]["metrics"]["products_staged"]
         if (len(products_staged) > 1):
             logging.info("Length of products_staged is more than 1. We are only looking at the first element for the product file path")
-        # All urls should have the same file path within them 
-        product_url = mozart_response["result"]["job"]["job_info"]["metrics"]["products_staged"][0]["urls"][0]
-        org_path = _org_bucket_product_path(mozart_response["result"]["job"]["job_info"]["metrics"]["products_staged"][0]["urls"])
-        if org_path is not None:
-            mozart_response["result"]["job"]["job_info"]["metrics"]["products_staged"][0]["product_folder_path"] = org_path
-            return mozart_response
-        jobs_output_folder_names = [settings.WORKSPACE_MOUNT_TRIAGE, settings.AWS_TRIAGE_WORKSPACE_BUCKET_PATH, settings.WORKSPACE_MOUNT_SUCCESSFUL_JOBS]
-        product_path = None
-        for jobs_output_folder_name in jobs_output_folder_names:
-            index_folder_name = product_url.find("/"+jobs_output_folder_name+"/")
-            if (index_folder_name != -1):
-                product_path = product_url[index_folder_name+1:]
-                # dps_output is in my private bucket which needs to be appended to its file path
-                if (jobs_output_folder_name == settings.WORKSPACE_MOUNT_SUCCESSFUL_JOBS):
-                    product_path = settings.WORKSPACE_MOUNT_PRIVATE + "/" + product_path
-                # triaged_job needs to map instead to triaged-jobs
-                elif (jobs_output_folder_name == settings.AWS_TRIAGE_WORKSPACE_BUCKET_PATH):
-                    product_path = product_path.replace(settings.AWS_TRIAGE_WORKSPACE_BUCKET_PATH, settings.WORKSPACE_MOUNT_TRIAGE, 1)
-                break
-        if (not product_path):      
-            product_path = "Product path unavailable, folder output name must be one of "+", ".join(jobs_output_folder_names)
-        mozart_response["result"]["job"]["job_info"]["metrics"]["products_staged"][0]["product_folder_path"] = product_path
+        workspace_path = workspace_path_for_urls(products_staged[0]["urls"])
+        products_staged[0]["workspace_path"] = workspace_path
+        # product_folder_path stays a string for older clients
+        folder_names = [settings.WORKSPACE_MOUNT_TRIAGE, settings.AWS_TRIAGE_WORKSPACE_BUCKET_PATH, settings.WORKSPACE_MOUNT_SUCCESSFUL_JOBS]
+        products_staged[0]["product_folder_path"] = workspace_path or \
+            "Product path unavailable, folder output name must be one of "+", ".join(folder_names)
     except Exception as ex: 
         logging.info("Product url path unable to be found because no products")
     return mozart_response

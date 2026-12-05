@@ -157,6 +157,22 @@ class TestAddProductPath(unittest.TestCase):
         self.assertEqual(self.path(hysds_util.add_product_path(self.response([url]))),
                          f"{settings.WORKSPACE_MOUNT_ORG_BUCKETS}/{ORG}/team/x/dps_output/algo/main/2026/11/19")
 
+    def test_workspace_path_matches_product_folder_path(self):
+        url = f"s3://s3-us-west-2.amazonaws.com:80/{ORG}/team/x/dps_output/algo"
+        resp = hysds_util.add_product_path(self.response([url]))
+        product = resp["result"]["job"]["job_info"]["metrics"]["products_staged"][0]
+        self.assertEqual(product["workspace_path"], product["product_folder_path"])
+
+    def test_unmapped_url_has_null_workspace_path(self):
+        url = f"s3://s3-us-west-2.amazonaws.com:80/{WORKSPACE}/elsewhere/file"
+        resp = hysds_util.add_product_path(self.response([url]))
+        self.assertIsNone(resp["result"]["job"]["job_info"]["metrics"]["products_staged"][0]["workspace_path"])
+        self.assertTrue(self.path(resp).startswith("Product path unavailable"))
+
+    def test_workspace_path_for_missing_urls(self):
+        self.assertIsNone(hysds_util.workspace_path_for_urls(None))
+        self.assertIsNone(hysds_util.workspace_path_for_urls([]))
+
 
 if __name__ == "__main__":
     unittest.main()

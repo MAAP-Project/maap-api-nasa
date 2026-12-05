@@ -733,6 +733,7 @@ class Result(Resource):
                             clickable_url += url.split(":80/")[1] + "/?region=us-east-1&tab=overview"
                     prod["links"].append({"href": clickable_url})
                     prod["id"] = product.get("id")
+                    prod["workspace_path"] = hysds.workspace_path_for_urls(product.get("urls"))
                     prod_list.append(prod)
                     if traceback is not None:
                         response_body["detail"] = "Job failed and traceback is " + str(traceback)
