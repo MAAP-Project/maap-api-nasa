@@ -7,7 +7,6 @@ import api.settings as settings
 import time
 import copy
 import api.utils.ogc_translate as ogc
-from api.utils.output_target import OUTPUT_TARGET_PARAMS
 from flask_api import status
 
 import api.utils.job_queue
@@ -242,12 +241,6 @@ def create_hysds_io(algorithm_description, inputs, verified=False, submission_ty
         params.append(verified_param)
         params.append(cmr_met_param)
 
-    # Output target (MAAP-Project/Community#1336). Optional with no default: when
-    # not submitted, the executor uses the default bucket + username.
-    for name in OUTPUT_TARGET_PARAMS:
-        if not any(p.get("name") == name for p in params):
-            params.append({"name": name, "from": "submitter", "type": "text", "optional": True})
-
     hysds_io["params"] = params
     return hysds_io
 
@@ -294,12 +287,6 @@ def create_job_spec(run_command, inputs, disk_usage, queue_name, verified=False)
         cmr_met_param["destination"] = "context"
         params.append(verified_param)
         params.append(cmr_met_param)
-    # Output target (MAAP-Project/Community#1336). Mozart drops params the job spec
-    # does not declare; "context" lands them in _context.json for the executor.
-    for name in OUTPUT_TARGET_PARAMS:
-        if not any(p.get("name") == name for p in params):
-            params.append({"name": name, "destination": "context"})
-
     job_spec["params"] = params
     return job_spec
 

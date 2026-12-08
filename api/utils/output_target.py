@@ -128,3 +128,21 @@ def apply_output_target(params, user_id, username, output_bucket=None, output_pr
     if target is not None:
         params["output_bucket"], params["output_prefix"] = target
     return params
+
+
+def reject_output_target(params, output_bucket=None, output_prefix=None):
+    """
+    For the legacy ``POST /dps/job`` endpoint, which does not support an output
+    target: its wrapper does not record one, so the value would be ignored.
+
+    Always removes both keys from ``params`` (this endpoint can submit any job
+    type, so they must never reach Mozart unchecked).
+
+    :raises OutputTargetError: 400 when either value is set
+    """
+    for name in OUTPUT_TARGET_PARAMS:
+        params.pop(name, None)
+    if not (_is_blank(output_bucket) and _is_blank(output_prefix)):
+        raise OutputTargetError(
+            "output_bucket and output_prefix are not supported by this endpoint; "
+            "use POST /ogc/processes/{process_id}/execution")

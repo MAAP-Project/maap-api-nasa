@@ -114,26 +114,26 @@ class TestApplyOutputTarget(unittest.TestCase):
             output_target.apply_output_target({}, 1, USER, ORG, None)
 
 
-class TestSpecBuilders(unittest.TestCase):
-    INPUTS = {"config": [{"name": "alpha", "data_type": "text"}], "positional": [], "file": []}
+class TestLegacySubmit(unittest.TestCase):
 
-    def test_hysds_io_declares_optional_output_target(self):
-        io = hysds_util.create_hysds_io("desc", self.INPUTS)
-        by_name = {p["name"]: p for p in io["params"]}
-        for name in ("output_bucket", "output_prefix"):
-            self.assertEqual(by_name[name], {"name": name, "from": "submitter", "type": "text", "optional": True})
-        self.assertIn("alpha", by_name)
+    def test_rejects_either_value(self):
+        for bucket, prefix in (("org-bucket", None), (None, "team"), ("org-bucket", "team")):
+            params = {"alpha": 1, "output_bucket": bucket, "output_prefix": prefix}
+            with self.assertRaises(OutputTargetError) as ctx:
+                output_target.reject_output_target(params, bucket, prefix)
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(params, {"alpha": 1})
 
-    def test_job_spec_routes_output_target_to_context(self):
-        spec = hysds_util.create_job_spec("run.sh", self.INPUTS, "10GB", "q")
-        by_name = {p["name"]: p for p in spec["params"]}
-        for name in ("output_bucket", "output_prefix"):
-            self.assertEqual(by_name[name], {"name": name, "destination": "context"})
+    def test_blank_values_are_stripped_and_allowed(self):
+        params = {"alpha": 1, "output_bucket": "", "output_prefix": None}
+        output_target.reject_output_target(params, "", None)
+        self.assertEqual(params, {"alpha": 1})
 
-    def test_algorithm_input_with_same_name_is_not_duplicated(self):
-        inputs = {"config": [{"name": "output_bucket", "data_type": "text"}]}
-        names = [p["name"] for p in hysds_util.create_job_spec("run.sh", inputs, "10GB", "q")["params"]]
-        self.assertEqual(names.count("output_bucket"), 1)
+    def test_legacy_specs_do_not_declare_output_target(self):
+        inputs = {"config": [{"name": "alpha", "data_type": "text"}], "positional": [], "file": []}
+        for spec in (hysds_util.create_hysds_io("desc", inputs),
+                     hysds_util.create_job_spec("run.sh", inputs, "10GB", "q")):
+            self.assertEqual([p["name"] for p in spec["params"]], ["alpha"])
 
 
 @patch.object(settings, "WORKSPACE_BUCKET", WORKSPACE)

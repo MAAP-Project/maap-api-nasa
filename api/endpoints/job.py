@@ -70,11 +70,9 @@ class Submit(Resource):
             job_time_limit = hysds_io.get("result").get("soft_time_limit", 86400)
             if job_queue.contains_time_limit(queue):
                 job_time_limit = int(queue.time_limit_minutes) * 60
-            # Output target is read from the job inputs, and always stripped from params
-            # unless it passes the permission check (MAAP-Project/Community#1336)
-            output_target.apply_output_target(params, user.id, user.username,
-                                              input_params.get("output_bucket"),
-                                              input_params.get("output_prefix"))
+            # Custom output targets are OGC only (MAAP-Project/Community#1336)
+            output_target.reject_output_target(params, input_params.get("output_bucket"),
+                                               input_params.get("output_prefix"))
             response = hysds.mozart_submit_job(job_type=job_type, params=params, dedup=dedup, queue=queue.queue_name,
                                                identifier=identifier, job_time_limit=int(job_time_limit))
 
