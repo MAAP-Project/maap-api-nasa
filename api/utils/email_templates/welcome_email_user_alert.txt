@@ -11,7 +11,7 @@ Resources:
 
 - MAAP Documentation: {docs_url}
 - Slack: Please join our Slack via this link {slack_invite_url}
-- Mailing List: Please subscribe to {mailing_list_email} (announcements only)
+- Please send a blank e-mail to {mailing_list_email} to subscribe to our NASA MAAP announcements mailing list.
 
 If you have any questions or encounter issues logging in, please email us at {support_contact_email} or reach out on Slack.
 

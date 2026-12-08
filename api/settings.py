@@ -157,7 +157,7 @@ MAAP_HUB_URL = os.getenv('MAAP_HUB_URL', '')
 MAAP_DOCS_URL = os.getenv('MAAP_DOCS_URL', 'https://docs.maap-project.org/en/hub/')
 MAAP_SLACK_INVITE_URL = os.getenv('MAAP_SLACK_INVITE_URL',
                                   'https://join.slack.com/t/esa-nasa-maap/shared_invite/zt-49i483gwk-tVgMd3Dg8FvaMFxDitP02g')
-MAAP_MAILING_LIST_EMAIL = os.getenv('MAAP_MAILING_LIST_EMAIL', 'nasa-maap-users@lists.nasa.gov')
+MAAP_MAILING_LIST_EMAIL = os.getenv('MAAP_MAILING_LIST_EMAIL', 'nasa-maap-users-join@lists.nasa.gov')
 MAAP_WELCOME_EMAIL_CC = os.getenv('MAAP_WELCOME_EMAIL_CC', 'support@maap-project.org')  # comma-delimited
 MAAP_SUPPORT_CONTACT_EMAIL = os.getenv('MAAP_SUPPORT_CONTACT_EMAIL', 'support@maap-project.org')  # named in the body
 
