@@ -68,17 +68,21 @@ def _get_admin_identity():
 
 
 def _is_jwt_auth():
-    """Check if the current request is authenticated via JWT (not a personal access token)."""
+    """Check if the current request is authenticated via JWT (not a personal access token).
+
+    The JWT must be unexpired: the grace window for expired tokens does not
+    apply here, because a personal access token minted from an expired JWT
+    would outlive that window (and can be created with no expiry at all)."""
     auth_header = request.headers.get("Authorization", "")
     if auth_header.lower().startswith("bearer "):
         token = auth_header.split(" ", 1)[1]
-        return verify_jwt_token(token) is not None
+        return verify_jwt_token(token, allow_expired_grace=False) is not None
 
     # proxy-ticket or cpticket with jwt: prefix
     for header_name in ("proxy-ticket", "cpticket"):
         value = request.headers.get(header_name, "")
         if value.lower().startswith("jwt:"):
-            return verify_jwt_token(value) is not None
+            return verify_jwt_token(value, allow_expired_grace=False) is not None
 
     return False
 
