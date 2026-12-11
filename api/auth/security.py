@@ -300,9 +300,7 @@ def _matches_secret(supplied, configured):
 
 
 def valid_dps_request():
-    if HEADER_DPS_TOKEN in request.headers:
-        return _matches_secret(request.headers[HEADER_DPS_TOKEN], settings.DPS_MACHINE_TOKEN)
-    return False
+    return _matches_secret(request.headers.get(HEADER_DPS_TOKEN), settings.DPS_MACHINE_TOKEN)
 
 
 def is_service_request():
