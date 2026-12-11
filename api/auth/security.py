@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import threading
 from functools import wraps
 import requests
@@ -249,7 +250,7 @@ def login_required(role=Role.ROLE_GUEST):
 
                 elif auth_header_name == HEADER_CAS_AUTHORIZATION:
                     # Validate CAS SECRET KEY
-                    is_valid = bool(auth_header_value == settings.CAS_SECRET_KEY)
+                    is_valid = _matches_secret(auth_header_value, settings.CAS_SECRET_KEY)
                     if not is_valid:
                         raise AuthenticationError("Invalid CAS secret key.")
                     else:
@@ -288,9 +289,36 @@ def login_required(role=Role.ROLE_GUEST):
         return wrap
     return login_required_outer
 
+def _matches_secret(supplied, configured):
+    """Constant-time comparison of a caller-supplied value against a configured
+    shared secret. An unset/empty configured secret never matches: both
+    CAS_SECRET_KEY and DPS_MACHINE_TOKEN default to '', and a plain equality
+    check would let an empty header value authenticate as a trusted service."""
+    if not configured or not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), configured.encode("utf-8"))
+
+
 def valid_dps_request():
     if HEADER_DPS_TOKEN in request.headers:
-        return settings.DPS_MACHINE_TOKEN == request.headers[HEADER_DPS_TOKEN]
+        return _matches_secret(request.headers[HEADER_DPS_TOKEN], settings.DPS_MACHINE_TOKEN)
+    return False
+
+
+def is_service_request():
+    """True when the current request is authenticated by a shared service secret
+    (CAS secret key or DPS machine token) rather than as a member.
+
+    Follows the same header precedence as login_required, so a request that
+    was authorized as a member (proxy-ticket / cpticket / Authorization) is
+    never treated as a service request. Endpoints that enforce per-member
+    ownership use this to keep the trusted service-to-service callers, for
+    which get_authorized_user() returns None, working."""
+    auth_header_name = get_auth_header()
+    if auth_header_name == HEADER_CAS_AUTHORIZATION:
+        return _matches_secret(request.headers.get(auth_header_name), settings.CAS_SECRET_KEY)
+    if auth_header_name == HEADER_DPS_TOKEN:
+        return valid_dps_request()
     return False
 
 
@@ -335,24 +363,23 @@ def verify_jwt_token(token):
         # Resolve the signing key from the process-wide cached JWKS
         signing_key = _get_jwks_client().get_signing_key_from_jwt(token)
 
-        # Decode and validate the token
-        try:
-            decoded_token = jwt_decode(token, signing_key, True)
-        except:
-            # Retry without expiration validation
-            decoded_token = jwt_decode(token, signing_key, False)
-            
-        return decoded_token
+        # Decode and validate the token. Signature, audience and expiration are
+        # all enforced, and a token without an `exp` claim is rejected: an
+        # expired token must never authenticate. (A previous fallback retried
+        # with expiration checking disabled, which made every issued token
+        # valid forever.) Long-lived access is what personal access tokens
+        # are for.
+        return jwt_decode(token, signing_key)
     except Exception as e:
         print("JWT validation error:", e)
         return None
 
-def jwt_decode(token, signing_key, verify_exp):
+def jwt_decode(token, signing_key):
     decoded_token = jwt.decode(
                 token,
                 signing_key.key,
                 algorithms=["RS256"],
                 audience=settings.JWT_AUDIENCE,
-                options={"verify_exp": verify_exp}
+                options={"verify_exp": True, "require": ["exp"]}
             )
     return decoded_token

@@ -11,7 +11,8 @@ from api.models.role import Role
 from api.restplus import api
 import api.settings as settings
 from api import constants
-from api.auth.security import get_authorized_user, login_required, valid_dps_request, edl_federated_request
+from api.auth.security import get_authorized_user, login_required, valid_dps_request, edl_federated_request, \
+    is_service_request
 from api.auth.cas_auth import get_urs_token
 from api.maap_database import db
 from api.models.member import Member as Member_db
@@ -109,8 +110,15 @@ class Member(Resource):
         result = json.loads(member_schema.dumps(member))
 
         # If the request originates from the logged-in user or DPS worker,
-        # include additional profile information belonging to the user
-        if valid_dps_request() or member.username == key:
+        # include additional profile information belonging to the user.
+        # This includes the member's session credential, so the comparison
+        # must be against the *authenticated caller*, never the looked-up row.
+        include_private = valid_dps_request()
+        if not include_private:
+            authorized_user = get_authorized_user()
+            include_private = authorized_user is not None and authorized_user.username == member.username
+
+        if include_private:
             pgt_ticket = db.session \
                 .query(MemberSession_db) \
                 .with_entities(MemberSession_db.session_key) \
@@ -257,10 +265,34 @@ class Member(Resource):
         if not isinstance(req_data, dict):
             return err_response("Valid JSON body object required.")
 
+        # A member may only update their own record. Admins, and the trusted
+        # service-to-service callers (CAS secret key / DPS token), may update
+        # any member.
+        authorized_user = get_authorized_user()
+        is_admin = is_service_request() or \
+            (authorized_user is not None and authorized_user.role_id == Role.ROLE_ADMIN)
+        if not is_admin and (authorized_user is None or authorized_user.username != key):
+            return err_response("You are not authorized to update this member.", status.HTTP_403_FORBIDDEN)
+
         member = db.session.query(Member_db).filter_by(username=key).first()
 
         if member is None:
             return err_response(msg="No member found with username " + key)
+
+        # Roles are assigned by admins only; a non-admin can never change a
+        # role, including their own. A request that merely echoes the current
+        # role back is tolerated so clients can PUT a whole member object.
+        new_role_id = member.role_id
+        if req_data.get("role_id") is not None:
+            try:
+                new_role_id = int(req_data["role_id"])
+            except (TypeError, ValueError):
+                return err_response("role_id must be an integer.")
+            if new_role_id != member.role_id:
+                if not is_admin:
+                    return err_response("Only an admin can change a member's role.", status.HTTP_403_FORBIDDEN)
+                if new_role_id not in (Role.ROLE_GUEST, Role.ROLE_MEMBER, Role.ROLE_ADMIN):
+                    return err_response("role_id is not a valid role.")
 
         email = req_data.get("email", member.email)
         if email != member.email:
@@ -277,7 +309,7 @@ class Member(Resource):
             member.public_ssh_key_modified_date = datetime.utcnow()
         member.public_ssh_key = req_data.get("public_ssh_key", member.public_ssh_key)
         member.public_ssh_key_name = req_data.get("public_ssh_key_name", member.public_ssh_key_name)
-        member.role_id = req_data.get("role_id", member.role_id)
+        member.role_id = new_role_id
         try:
             db.session.commit()
         except Exception as e:
