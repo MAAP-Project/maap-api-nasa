@@ -121,6 +121,41 @@ class TestDpsTokenEndpoint:
         assert first == second == third
         assert len(_system_tokens(email)) == 1
 
+    def test_undecryptable_stored_token_is_replaced(self, client):
+        """If FERNET_KEY changes, the stored token can no longer be decrypted.
+        DPS requests must get a new token instead of failing."""
+        from cryptography.fernet import Fernet
+        from api.utils import dps_token_util
+
+        email = _create_member("jobuser").email
+        original = _dps_get(client, "jobuser").get_json()["session_key"]
+
+        with patch.object(dps_token_util, "_fernet", Fernet(Fernet.generate_key())):
+            resp = _dps_get(client, "jobuser")
+            assert resp.status_code == 200
+            replacement = resp.get_json()["session_key"]
+            assert replacement and replacement != original
+
+            # The replacement is reused from then on: no new token per request.
+            assert _dps_get(client, "jobuser").get_json()["session_key"] == replacement
+            assert len(_system_tokens(email)) == 2
+
+            # Both authenticate: jobs already running with the original keep working.
+            for token in (original, replacement):
+                job_resp = client.get(SELF_ENDPOINT, headers={"proxy-ticket": token})
+                assert job_resp.status_code == 200
+                assert job_resp.get_json()["username"] == "jobuser"
+
+    def test_corrupt_stored_token_is_replaced(self, client):
+        email = _create_member("jobuser").email
+        original = _dps_get(client, "jobuser").get_json()["session_key"]
+        _system_tokens(email)[0].token_encrypted = "not-a-fernet-token"
+        db.session.commit()
+
+        resp = _dps_get(client, "jobuser")
+        assert resp.status_code == 200
+        assert resp.get_json()["session_key"] != original
+
     def test_self_request_does_not_return_a_session_key(self, client):
         """A user reading their own record is never handed the stored session
         (nor a DPS token): only a DPS request receives a session_key."""

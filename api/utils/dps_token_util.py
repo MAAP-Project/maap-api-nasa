@@ -23,7 +23,7 @@ import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import or_
 
 import api.settings as settings
@@ -77,8 +77,20 @@ def get_or_create_dps_token(user_identifier):
 
     if current is not None and current.expires_at is not None \
             and current.expires_at - now > renewal_threshold:
-        db.session.commit()
-        return _get_fernet().decrypt(current.token_encrypted.encode("utf-8")).decode("utf-8")
+        try:
+            raw_token = _get_fernet().decrypt(current.token_encrypted.encode("utf-8")).decode("utf-8")
+        except InvalidToken:
+            # The stored ciphertext cannot be read with the current FERNET_KEY
+            # (the key was rotated, or the value is corrupt). Fall through and
+            # issue a new token rather than failing every DPS request until
+            # this one nears expiry. The unreadable token is left to expire:
+            # its hash still authenticates jobs already running with it. The
+            # new token expires later, so it is the one picked up from now on.
+            log.warning("Stored DPS token for %s could not be decrypted; issuing a new one",
+                        user_identifier)
+        else:
+            db.session.commit()
+            return raw_token
 
     raw_token = secrets.token_urlsafe(32)
     pat = PersonalAccessToken(
