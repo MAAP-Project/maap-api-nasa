@@ -11,7 +11,8 @@ from flask_restx import Resource
 import api.settings as settings
 from api import constants
 from api.restplus import api
-from api.auth.security import get_authorized_user, login_required, verify_jwt_token
+from api.auth.security import get_authorized_user, login_required, verify_jwt_token, get_auth_header, \
+    HEADER_AUTHORIZATION, HEADER_PROXY_TICKET, HEADER_CP_TICKET
 from api.maap_database import db
 from api.models.member import Member
 from api.models.personal_access_token import PersonalAccessToken
@@ -72,17 +73,26 @@ def _is_jwt_auth():
 
     The JWT must be unexpired: the grace window for expired tokens does not
     apply here, because a personal access token minted from an expired JWT
-    would outlive that window (and can be created with no expiry at all)."""
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.lower().startswith("bearer "):
-        token = auth_header.split(" ", 1)[1]
+    would outlive that window (and can be created with no expiry at all).
+
+    Only the header that actually authenticated the request is considered
+    (get_auth_header, the same precedence login_required and
+    get_authorized_user use). Checking any other header would let a caller
+    pair someone else's non-JWT credential in one header with their own fresh
+    JWT in another, and mint a token for the other person."""
+    header_name = get_auth_header()
+    value = request.headers.get(header_name, "") if header_name else ""
+
+    if header_name == HEADER_AUTHORIZATION:
+        if not value.lower().startswith("bearer "):
+            return False
+        token = value.split(" ", 1)[1]
         return verify_jwt_token(token, allow_expired_grace=False) is not None
 
-    # proxy-ticket or cpticket with jwt: prefix
-    for header_name in ("proxy-ticket", "cpticket"):
-        value = request.headers.get(header_name, "")
-        if value.lower().startswith("jwt:"):
-            return verify_jwt_token(value, allow_expired_grace=False) is not None
+    if header_name in (HEADER_PROXY_TICKET, HEADER_CP_TICKET):
+        if not value.lower().startswith("jwt:"):
+            return False
+        return verify_jwt_token(value, allow_expired_grace=False) is not None
 
     return False
 

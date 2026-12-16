@@ -331,6 +331,13 @@ def is_service_request():
     return False
 
 
+def is_dps_service_request():
+    """True when the current request is authenticated by the DPS machine token
+    specifically (not as a member, and not by the CAS secret key, both of
+    which take precedence over the dps-token header)."""
+    return get_auth_header() == HEADER_DPS_TOKEN and valid_dps_request()
+
+
 def get_auth_header():
     if HEADER_PROXY_TICKET in request.headers:
         return HEADER_PROXY_TICKET

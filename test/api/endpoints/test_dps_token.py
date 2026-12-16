@@ -121,8 +121,9 @@ class TestDpsTokenEndpoint:
         assert first == second == third
         assert len(_system_tokens(email)) == 1
 
-    def test_self_request_still_returns_latest_session_key(self, client):
-        """The non-DPS branch (user reading their own record) is unchanged."""
+    def test_self_request_does_not_return_a_session_key(self, client):
+        """A user reading their own record is never handed the stored session
+        (nor a DPS token): only a DPS request receives a session_key."""
         member = _create_member("selfuser")
         email = member.email
         db.session.add(MemberSession(member_id=member.id, session_key="PGT-1-old",
@@ -137,7 +138,9 @@ class TestDpsTokenEndpoint:
             resp = client.get("/api/members/selfuser", headers={"proxy-ticket": "PGT-2-latest"})
 
         assert resp.status_code == 200
-        assert resp.get_json()["session_key"] == "PGT-2-latest"
+        assert "session_key" not in resp.get_json()
+        assert "PGT-2-latest" not in resp.get_data(as_text=True)
+        assert len(_system_tokens(email)) == 0
         assert _system_tokens(email) == []
 
     def test_dps_request_for_unknown_member_is_404(self, client):

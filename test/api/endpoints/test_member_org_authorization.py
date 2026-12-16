@@ -1,7 +1,8 @@
 """Authorization on the member and organization endpoints:
 
-- GET /members/<username> only returns the session credential to that member
-  (or the DPS worker), never to another signed-in user.
+- GET /members/<username> and GET /members/self never return a member's
+  stored session credential. Only the DPS worker receives a session_key, and
+  that is a system-issued token rather than the stored session.
 - PUT /members/<username> is limited to the member themself or an admin, and
   only an admin can change a role.
 - Creating, editing and deleting organizations requires an admin.
@@ -112,10 +113,33 @@ class TestMemberGet:
         assert resp.status_code == 200
         assert "session_key" not in resp.get_json()
 
-    def test_member_receives_own_session_key(self, client):
+    def test_member_does_not_receive_own_session_key(self, client):
         resp = client.get("/api/members/bob", headers=_as("bob"))
         assert resp.status_code == 200
-        assert resp.get_json()["session_key"] == SESSION_KEYS["bob"]
+        body = resp.get_json()
+        assert "session_key" not in body
+        assert SESSION_KEYS["bob"] not in resp.get_data(as_text=True)
+        # The rest of the member's own private profile is still returned.
+        assert "public_ssh_key_name" in body
+
+    def test_self_endpoint_does_not_return_session_key(self, client):
+        resp = client.get("/api/members/self", headers=_as("bob"))
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["username"] == "bob"
+        assert "session_key" not in body
+        assert SESSION_KEYS["bob"] not in resp.get_data(as_text=True)
+
+    def test_job_token_cannot_read_the_stored_session(self, client):
+        # What job code can do with the MAAP_PGT a DPS job is started with.
+        with patch.object(settings, "DPS_MACHINE_TOKEN", "the-dps-token"):
+            job_token = client.get("/api/members/bob",
+                                   headers={"dps-token": "the-dps-token"}).get_json()["session_key"]
+        for path in ("/api/members/self", "/api/members/bob"):
+            resp = client.get(path, headers={"proxy-ticket": job_token})
+            assert resp.status_code == 200
+            assert "session_key" not in resp.get_json()
+            assert SESSION_KEYS["bob"] not in resp.get_data(as_text=True)
 
     def test_dps_worker_receives_system_token_not_stored_session(self, client):
         with patch.object(settings, "DPS_MACHINE_TOKEN", "the-dps-token"):
@@ -192,6 +216,34 @@ class TestMemberPut:
         resp = self._put(client, "alice", {"role_id": 99}, _as("admin1"))
         assert resp.status_code == 400
         assert _role_of("alice") == Role.ROLE_GUEST
+
+    def test_dps_token_cannot_change_a_role(self, client):
+        with patch.object(settings, "DPS_MACHINE_TOKEN", "the-dps-token"):
+            for target, original in (("alice", Role.ROLE_GUEST), ("bob", Role.ROLE_MEMBER)):
+                resp = self._put(client, target, {"role_id": Role.ROLE_ADMIN},
+                                 {"dps-token": "the-dps-token"})
+                assert resp.status_code == 403
+                assert _role_of(target) == original
+
+    def test_dps_token_role_block_does_not_affect_other_fields(self, client):
+        # Unchanged behaviour: the DPS token can still update non-role fields,
+        # and may echo the current role back.
+        with patch.object(settings, "DPS_MACHINE_TOKEN", "the-dps-token"):
+            resp = self._put(client, "alice", {"first_name": "Alicia", "role_id": Role.ROLE_GUEST},
+                             {"dps-token": "the-dps-token"})
+        assert resp.status_code == 200
+        db.session.expire_all()
+        assert db.session.query(Member).filter_by(username="alice").first().first_name == "Alicia"
+        assert _role_of("alice") == Role.ROLE_GUEST
+
+    def test_admin_member_role_change_ignores_a_stray_dps_header(self, client):
+        # A request authenticated as an admin member is judged as that admin,
+        # whatever other headers it carries.
+        with patch.object(settings, "DPS_MACHINE_TOKEN", "the-dps-token"):
+            resp = self._put(client, "alice", {"role_id": Role.ROLE_MEMBER},
+                             {**_as("admin1"), "dps-token": "the-dps-token"})
+        assert resp.status_code == 200
+        assert _role_of("alice") == Role.ROLE_MEMBER
 
     def test_service_request_can_update_member(self, client):
         with patch.object(settings, "CAS_SECRET_KEY", "the-secret"):
