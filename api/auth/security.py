@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import threading
+import time
 from functools import wraps
 import requests
 from flask import request, abort
@@ -41,6 +42,16 @@ def _get_jwks_client():
                 )
     return _jwks_client
 
+
+# How long after its `exp` a Keycloak JWT is still accepted for ordinary API
+# access. TEMPORARY: JupyterHub hands each workspace (and its s3fs sidecar) the
+# ID token from the user's last hub login as MAAP_PGT and never refreshes it,
+# so workspaces present tokens that expired minutes after login. Strict
+# expiration broke bucket mounts and workspace API calls. This window keeps
+# them working while bounding a token's life, instead of the earlier behaviour
+# of accepting expired tokens forever. Remove it (pass allow_expired_grace=False
+# everywhere) once the hub issues workspaces a personal access token.
+JWT_EXPIRED_GRACE_SECONDS = 10 * 24 * 60 * 60  # 10 days
 
 HEADER_PROXY_TICKET = "proxy-ticket"
 THIRD_PARTY_AUTH_HEADER_GITLAB = "X-Gitlab-Token"
@@ -353,7 +364,14 @@ def edl_federated_request(url, stream_response=False):
     return response
 
 # --- HELPER FUNCTION TO VALIDATE JWT ---
-def verify_jwt_token(token):
+def verify_jwt_token(token, allow_expired_grace=True):
+    """Validate a Keycloak JWT and return its claims, or None if it is invalid.
+
+    Signature, audience and the presence of an `exp` claim are always
+    enforced. By default a token is still accepted for up to
+    JWT_EXPIRED_GRACE_SECONDS after it expires (see that constant for why).
+    Pass allow_expired_grace=False where an expired token must never be
+    honoured, e.g. when minting a longer-lived credential from it."""
     try:
         if token.startswith("jwt:"):
             token = token[4:]
@@ -361,23 +379,23 @@ def verify_jwt_token(token):
         # Resolve the signing key from the process-wide cached JWKS
         signing_key = _get_jwks_client().get_signing_key_from_jwt(token)
 
-        # Decode and validate the token. Signature, audience and expiration are
-        # all enforced, and a token without an `exp` claim is rejected: an
-        # expired token must never authenticate. (A previous fallback retried
-        # with expiration checking disabled, which made every issued token
-        # valid forever.) Long-lived access is what personal access tokens
-        # are for.
-        return jwt_decode(token, signing_key)
+        grace_seconds = JWT_EXPIRED_GRACE_SECONDS if allow_expired_grace else 0
+        return jwt_decode(token, signing_key, grace_seconds)
     except Exception as e:
         print("JWT validation error:", e)
         return None
 
-def jwt_decode(token, signing_key):
+def jwt_decode(token, signing_key, expired_grace_seconds=0):
+    # Expiration is checked here rather than by pyjwt so the grace window
+    # applies to `exp` only. (pyjwt's `leeway` would also loosen the
+    # not-before and issued-at checks.)
     decoded_token = jwt.decode(
                 token,
                 signing_key.key,
                 algorithms=["RS256"],
                 audience=settings.JWT_AUDIENCE,
-                options={"verify_exp": True, "require": ["exp"]}
+                options={"verify_exp": False, "require": ["exp"]}
             )
+    if time.time() > float(decoded_token["exp"]) + expired_grace_seconds:
+        raise jwt.ExpiredSignatureError("Signature has expired")
     return decoded_token
