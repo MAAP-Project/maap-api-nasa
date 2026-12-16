@@ -1,4 +1,6 @@
 import hashlib
+import hmac
+import threading
 from functools import wraps
 import requests
 from flask import request, abort
@@ -13,6 +15,32 @@ from api.models.personal_access_token import PersonalAccessToken
 from api.models.role import Role
 import jwt
 from jwt import PyJWKClient
+
+# One JWKS client per worker process, created lazily on first use.
+# PyJWKClient caches the fetched key set (lifespan 300 s) and refetches once if
+# a token's `kid` is unknown, so key rotation is handled. The previous code
+# created a new instance per request, which started with an empty cache and
+# paid a full TCP+TLS round trip to Keycloak (~200 ms) on every
+# JWT-authenticated call, and inherited pyjwt's 30 s default timeout.
+# Lazy construction keeps import working when KEYCLOAK_* is unset (tests,
+# local dev): newer pyjwt validates the URI scheme in the constructor.
+_jwks_client = None
+_jwks_client_lock = threading.Lock()
+
+
+def _get_jwks_client():
+    global _jwks_client
+    if _jwks_client is None:
+        with _jwks_client_lock:
+            if _jwks_client is None:
+                _jwks_client = PyJWKClient(
+                    settings.KEYCLOAK_JWKS_URL,
+                    cache_jwk_set=True,
+                    lifespan=300,
+                    timeout=settings.REQUESTS_TIMEOUT_SECONDS,
+                )
+    return _jwks_client
+
 
 HEADER_PROXY_TICKET = "proxy-ticket"
 THIRD_PARTY_AUTH_HEADER_GITLAB = "X-Gitlab-Token"
@@ -222,7 +250,7 @@ def login_required(role=Role.ROLE_GUEST):
 
                 elif auth_header_name == HEADER_CAS_AUTHORIZATION:
                     # Validate CAS SECRET KEY
-                    is_valid = bool(auth_header_value == settings.CAS_SECRET_KEY)
+                    is_valid = _matches_secret(auth_header_value, settings.CAS_SECRET_KEY)
                     if not is_valid:
                         raise AuthenticationError("Invalid CAS secret key.")
                     else:
@@ -261,9 +289,34 @@ def login_required(role=Role.ROLE_GUEST):
         return wrap
     return login_required_outer
 
+def _matches_secret(supplied, configured):
+    """Constant-time comparison of a caller-supplied value against a configured
+    shared secret. An unset/empty configured secret never matches: both
+    CAS_SECRET_KEY and DPS_MACHINE_TOKEN default to '', and a plain equality
+    check would let an empty header value authenticate as a trusted service."""
+    if not configured or not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), configured.encode("utf-8"))
+
+
 def valid_dps_request():
-    if HEADER_DPS_TOKEN in request.headers:
-        return settings.DPS_MACHINE_TOKEN == request.headers[HEADER_DPS_TOKEN]
+    return _matches_secret(request.headers.get(HEADER_DPS_TOKEN), settings.DPS_MACHINE_TOKEN)
+
+
+def is_service_request():
+    """True when the current request is authenticated by a shared service secret
+    (CAS secret key or DPS machine token) rather than as a member.
+
+    Follows the same header precedence as login_required, so a request that
+    was authorized as a member (proxy-ticket / cpticket / Authorization) is
+    never treated as a service request. Endpoints that enforce per-member
+    ownership use this to keep the trusted service-to-service callers, for
+    which get_authorized_user() returns None, working."""
+    auth_header_name = get_auth_header()
+    if auth_header_name == HEADER_CAS_AUTHORIZATION:
+        return _matches_secret(request.headers.get(auth_header_name), settings.CAS_SECRET_KEY)
+    if auth_header_name == HEADER_DPS_TOKEN:
+        return valid_dps_request()
     return False
 
 
@@ -305,28 +358,26 @@ def verify_jwt_token(token):
         if token.startswith("jwt:"):
             token = token[4:]
 
-        # Fetch JWKS keys from Keycloak
-        jwks_client = PyJWKClient(settings.KEYCLOAK_JWKS_URL)
-        signing_key = jwks_client.get_signing_key_from_jwt(token)
+        # Resolve the signing key from the process-wide cached JWKS
+        signing_key = _get_jwks_client().get_signing_key_from_jwt(token)
 
-        # Decode and validate the token
-        try:
-            decoded_token = jwt_decode(token, signing_key, True)
-        except:
-            # Retry without expiration validation
-            decoded_token = jwt_decode(token, signing_key, False)
-            
-        return decoded_token
+        # Decode and validate the token. Signature, audience and expiration are
+        # all enforced, and a token without an `exp` claim is rejected: an
+        # expired token must never authenticate. (A previous fallback retried
+        # with expiration checking disabled, which made every issued token
+        # valid forever.) Long-lived access is what personal access tokens
+        # are for.
+        return jwt_decode(token, signing_key)
     except Exception as e:
         print("JWT validation error:", e)
         return None
 
-def jwt_decode(token, signing_key, verify_exp):
+def jwt_decode(token, signing_key):
     decoded_token = jwt.decode(
                 token,
                 signing_key.key,
                 algorithms=["RS256"],
                 audience=settings.JWT_AUDIENCE,
-                options={"verify_exp": verify_exp}
+                options={"verify_exp": True, "require": ["exp"]}
             )
     return decoded_token

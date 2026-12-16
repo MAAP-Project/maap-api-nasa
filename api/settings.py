@@ -46,6 +46,13 @@ REGISTER_JOB_REPO_ID = os.getenv('REGISTER_JOB_REPO_ID', '')  # Enter project ID
 GITLAB_URL = os.getenv('GITLAB_URL', 'https://repo.dit.maap-project.org')
 GITLAB_TOKEN = os.getenv('GITLAB_TOKEN', 'foobar')
 GITLAB_API_TOKEN = os.getenv('GITLAB_API_TOKEN','')  # New setting inherited from sister, remove comment after API is stable
+# Credentials injected into algorithm repository URLs that point at the MAAP GitLab host, so the
+# downstream HySDS container build can clone them once anonymous repo access is disabled.
+# GITLAB_CLONE_USER is the GitLab service account that owns the read_repository PAT.
+# GITLAB_CLONE_TOKEN_VAR names the environment variable that holds that PAT on the build system;
+# the API only writes the literal placeholder "${<var>}" into config.txt, never the token itself.
+GITLAB_CLONE_USER = os.getenv('GITLAB_CLONE_USER', 'maap-api-svc')
+GITLAB_CLONE_TOKEN_VAR = os.getenv('GITLAB_CLONE_TOKEN_VAR', 'GITLAB_CLONE_TOKEN')
 DEPLOY_PROCESS_EXECUTION_VENUE = os.getenv('DEPLOY_PROCESS_EXECUTION_VENUE', 'gitlab')
 GITLAB_PROJECT_ID_POST_PROCESS = os.getenv('GITLAB_PROJECT_ID_POST_PROCESS', 31)
 GITLAB_BUILD_APP_PACK_PROJECT_ID = os.getenv('GITLAB_BUILD_APP_PACK_PROJECT_ID')
@@ -100,6 +107,8 @@ WORKSPACE_MOUNT_PUBLIC = os.getenv('WORKSPACE_MOUNT_PUBLIC', 'my-public-bucket')
 WORKSPACE_MOUNT_SHARED = os.getenv('WORKSPACE_MOUNT_SHARED', 'shared-buckets')
 WORKSPACE_MOUNT_TRIAGE = os.getenv('WORKSPACE_MOUNT_TRIAGE', 'triaged-jobs')
 WORKSPACE_MOUNT_SUCCESSFUL_JOBS = os.getenv('WORKSPACE_MOUNT_SUCCESSFUL_JOBS', 'dps_output')
+# Workspace mount that holds org buckets as <mount>/<bucket>/<prefix>/... (job outputs in org buckets)
+WORKSPACE_MOUNT_ORG_BUCKETS = os.getenv('WORKSPACE_MOUNT_ORG_BUCKETS', 'my-team-buckets')
 AWS_SHARED_WORKSPACE_BUCKET_PATH = os.getenv('AWS_SHARED_WORKSPACE_BUCKET_PATH', 'shared')
 AWS_TRIAGE_WORKSPACE_BUCKET_PATH = os.getenv('AWS_TRIAGE_WORKSPACE_BUCKET_PATH', 'dataset/triaged_job')
 AWS_REQUESTER_PAYS_BUCKET_ARN = os.getenv('AWS_REQUESTER_PAYS_BUCKET_ARN', 'arn:aws:iam::???:role/???')
@@ -114,6 +123,12 @@ ALLOWED_SSH_KEY_EXTENSIONS = os.getenv('ALLOWED_SSH_KEY_EXTENSIONS', '.txt,.pub,
 MAX_SHAPEFILE_ZIP_SIZE_BYTES = int(os.getenv('MAX_SHAPEFILE_ZIP_SIZE_BYTES', 10 * 1024 * 1024)) # 10MB
 MAX_SHAPEFILE_UNCOMPRESSED_SIZE_BYTES = int(os.getenv('MAX_SHAPEFILE_UNCOMPRESSED_SIZE_BYTES', 50 * 1024 * 1024)) # 50MB
 REQUESTS_TIMEOUT_SECONDS = int(os.getenv('REQUESTS_TIMEOUT_SECONDS', 10))
+# CMR searches: connect timeout is short, read timeout is generous because a
+# full 2000-result echo10 page can take several seconds. Transient 502/503/504
+# responses and connection errors are retried this many times with backoff.
+CMR_CONNECT_TIMEOUT_SECONDS = int(os.getenv('CMR_CONNECT_TIMEOUT_SECONDS', 5))
+CMR_READ_TIMEOUT_SECONDS = int(os.getenv('CMR_READ_TIMEOUT_SECONDS', 60))
+CMR_RETRIES = int(os.getenv('CMR_RETRIES', 3))
 
 
 # SMTP
@@ -137,6 +152,16 @@ MEMBER_EMAIL_NOTIFICATIONS_ENABLED = str2bool(os.getenv('MEMBER_EMAIL_NOTIFICATI
 
 # PORTAL PATHS
 PORTAL_ADMIN_DASHBOARD_PATH = os.getenv('PORTAL_ADMIN_DASHBOARD_PATH', '')
+
+# WELCOME EMAIL (admin-triggered from the Console: Admin > Users > "Send welcome email")
+# Blank MAAP_HUB_URL derives the Hub URL from the environment (https://hub[.<env>].maap-project.org).
+MAAP_HUB_URL = os.getenv('MAAP_HUB_URL', '')
+MAAP_DOCS_URL = os.getenv('MAAP_DOCS_URL', 'https://docs.maap-project.org/en/hub/')
+MAAP_SLACK_INVITE_URL = os.getenv('MAAP_SLACK_INVITE_URL',
+                                  'https://join.slack.com/t/esa-nasa-maap/shared_invite/zt-49i483gwk-tVgMd3Dg8FvaMFxDitP02g')
+MAAP_MAILING_LIST_EMAIL = os.getenv('MAAP_MAILING_LIST_EMAIL', 'nasa-maap-users-join@lists.nasa.gov')
+MAAP_WELCOME_EMAIL_CC = os.getenv('MAAP_WELCOME_EMAIL_CC', 'support@maap-project.org')  # comma-delimited
+MAAP_SUPPORT_CONTACT_EMAIL = os.getenv('MAAP_SUPPORT_CONTACT_EMAIL', 'support@maap-project.org')  # named in the body
 
 # ESA Interoperability
 ESA_ISS_HOST = os.getenv('ESA_ISS_HOST', "")
