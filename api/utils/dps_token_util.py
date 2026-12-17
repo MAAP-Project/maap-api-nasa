@@ -34,6 +34,13 @@ log = logging.getLogger(__name__)
 
 DPS_TOKEN_NAME = "DPS job token (system-issued)"
 
+# Prefix on every system-issued job token, so one can be told apart at a glance
+# (in logs, in a leaked-secret report) from a user-created personal access
+# token or a Keycloak JWT. "job-" rather than "dps-" to avoid confusion with
+# the DPS machine token, which is what the `dps-token` header carries. The
+# prefix is part of the token: it is included in the stored hash.
+DPS_TOKEN_PREFIX = "job-"
+
 _fernet = None
 
 
@@ -92,7 +99,7 @@ def get_or_create_dps_token(user_identifier):
             db.session.commit()
             return raw_token
 
-    raw_token = secrets.token_urlsafe(32)
+    raw_token = DPS_TOKEN_PREFIX + secrets.token_urlsafe(32)
     pat = PersonalAccessToken(
         user_identifier=user_identifier,
         user_origin=settings.NASA_CAS_OIDC_ORIGIN,

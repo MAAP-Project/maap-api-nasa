@@ -17,7 +17,7 @@ from api.models.member_session import MemberSession
 from api.models.personal_access_token import PersonalAccessToken
 from api.models.role import Role
 from api.auth.security import validate_personal_access_token
-from api.utils.dps_token_util import get_or_create_dps_token, DPS_TOKEN_NAME
+from api.utils.dps_token_util import get_or_create_dps_token, DPS_TOKEN_NAME, DPS_TOKEN_PREFIX
 from api.utils.security_utils import ExternalServiceError
 
 
@@ -98,6 +98,9 @@ class TestDpsTokenEndpoint:
         assert resp.status_code == 200
         token = resp.get_json()["session_key"]
         assert token
+        assert DPS_TOKEN_PREFIX == "job-"
+        assert token.startswith(DPS_TOKEN_PREFIX)
+        assert len(token) > len(DPS_TOKEN_PREFIX) + 40  # prefix + 32 random bytes, url-safe
 
         # The DPS job then presents it as MAAP_PGT (proxy-ticket header) —
         # which must work with CAS unreachable.
@@ -120,6 +123,42 @@ class TestDpsTokenEndpoint:
 
         assert first == second == third
         assert len(_system_tokens(email)) == 1
+
+    def test_prefixed_token_authenticates_in_every_header(self, client):
+        _create_member("jobuser")
+        token = _dps_get(client, "jobuser").get_json()["session_key"]
+        assert token.startswith(DPS_TOKEN_PREFIX)
+
+        for headers in ({"proxy-ticket": token}, {"cpticket": token},
+                        {"Authorization": f"Bearer {token}"}):
+            resp = client.get(SELF_ENDPOINT, headers=headers)
+            assert resp.status_code == 200, headers
+            assert resp.get_json()["username"] == "jobuser"
+
+        # Without the prefix it is a different string and does not authenticate.
+        with patch("api.auth.cas_auth.validate_cas_request", side_effect=_cas_down):
+            resp = client.get(SELF_ENDPOINT, headers={"proxy-ticket": token[len(DPS_TOKEN_PREFIX):]})
+        assert resp.status_code != 200
+
+    def test_unprefixed_token_issued_before_the_prefix_keeps_working(self, client):
+        """Tokens already issued without a prefix stay valid and are still
+        reused until they roll over; only newly issued tokens are prefixed."""
+        from cryptography.fernet import Fernet
+
+        email = _create_member("jobuser").email
+        legacy = "legacy-unprefixed-token-value"
+        fernet = Fernet(settings.FERNET_KEY)
+        db.session.add(PersonalAccessToken(
+            user_identifier=email, user_origin=settings.NASA_CAS_OIDC_ORIGIN,
+            token_name=DPS_TOKEN_NAME,
+            token_hash=hashlib.sha256(legacy.encode()).hexdigest(),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=47),
+            token_encrypted=fernet.encrypt(legacy.encode()).decode()))
+        db.session.commit()
+
+        assert _dps_get(client, "jobuser").get_json()["session_key"] == legacy
+        resp = client.get(SELF_ENDPOINT, headers={"proxy-ticket": legacy})
+        assert resp.status_code == 200
 
     def test_undecryptable_stored_token_is_replaced(self, client):
         """If FERNET_KEY changes, the stored token can no longer be decrypted.
