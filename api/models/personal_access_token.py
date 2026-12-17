@@ -24,6 +24,13 @@ class PersonalAccessToken(Base):
     token_encrypted = db.Column(db.String())
 
     @property
+    def system_issued(self):
+        """True for tokens the API issued itself (today: the DPS job token)
+        rather than ones a user created. Inferred from token_encrypted, which
+        only system-issued tokens set; there is no dedicated column yet."""
+        return self.token_encrypted is not None
+
+    @property
     def is_active(self):
         if self.revoked_at is not None:
             return False

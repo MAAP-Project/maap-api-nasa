@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 
 import hashlib
 import requests
+from sqlalchemy import or_
 from flask import request
 from flask_api import status
 from flask_restx import Resource
@@ -185,10 +186,17 @@ def _list_tokens_for_user(user_identifier, user_origin=None, check_member=False)
     size = request.args.get("size", 20, type=int)
     size = min(size, 100)
 
+    # Expired system-issued tokens (the DPS job token) are left out: they are
+    # rolled over and pruned by the API, so an expired one is only noise to
+    # the user. Expired user-created tokens are still listed.
+    now = datetime.now(timezone.utc)
     query = (
         db.session.query(PersonalAccessToken)
         .filter_by(user_identifier=user_identifier)
         .filter(PersonalAccessToken.revoked_at.is_(None))
+        .filter(or_(PersonalAccessToken.token_encrypted.is_(None),
+                    PersonalAccessToken.expires_at.is_(None),
+                    PersonalAccessToken.expires_at > now))
         .order_by(PersonalAccessToken.created_at.desc())
     )
     if user_origin is not None:
@@ -204,6 +212,7 @@ def _list_tokens_for_user(user_identifier, user_origin=None, check_member=False)
             "expires_at": t.expires_at.isoformat() if t.expires_at else None,
             "created_at": t.created_at.isoformat() if t.created_at else None,
             "is_active": t.is_active,
+            "system_issued": t.system_issued,
         }
         for t in tokens
     ]
@@ -388,6 +397,7 @@ def _list_esa_tokens(user_identifier):
             "expires_at": t.get("expires_at"),
             "created_at": _created_at(t),
             "is_active": t.get("is_active", True),
+            "system_issued": False,
         }
         for t in esa_tokens
     ]

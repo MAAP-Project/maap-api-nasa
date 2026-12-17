@@ -160,6 +160,48 @@ class TestDpsTokenEndpoint:
         resp = client.get(SELF_ENDPOINT, headers={"proxy-ticket": legacy})
         assert resp.status_code == 200
 
+    def _list_tokens(self, client, auth_token):
+        resp = client.get("/api/gateway/members/self/tokens?include_esa=false",
+                          headers={"proxy-ticket": auth_token})
+        assert resp.status_code == 200
+        return resp.get_json()
+
+    def _add_token(self, email, name, expires_in_hours, system=False):
+        from cryptography.fernet import Fernet
+
+        raw = f"raw-{name}"
+        db.session.add(PersonalAccessToken(
+            user_identifier=email, user_origin=settings.NASA_CAS_OIDC_ORIGIN, token_name=name,
+            token_hash=hashlib.sha256(raw.encode()).hexdigest(),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=expires_in_hours),
+            token_encrypted=Fernet(settings.FERNET_KEY).encrypt(raw.encode()).decode() if system else None))
+        db.session.commit()
+        return raw
+
+    def test_token_list_flags_system_issued_tokens(self, client):
+        email = _create_member("jobuser").email
+        self._add_token(email, "my-own-token", expires_in_hours=24)
+        job_token = _dps_get(client, "jobuser").get_json()["session_key"]
+
+        listed = {t["token_name"]: t for t in self._list_tokens(client, job_token)}
+        assert listed[DPS_TOKEN_NAME]["system_issued"] is True
+        assert listed["my-own-token"]["system_issued"] is False
+
+    def test_token_list_omits_expired_system_tokens_only(self, client):
+        email = _create_member("jobuser").email
+        own = self._add_token(email, "my-own-token", expires_in_hours=24)
+        self._add_token(email, "my-expired-token", expires_in_hours=-1)
+        self._add_token(email, "expired-system-token", expires_in_hours=-1, system=True)
+        self._add_token(email, "live-system-token", expires_in_hours=30, system=True)
+
+        names = [t["token_name"] for t in self._list_tokens(client, own)]
+        assert "expired-system-token" not in names
+        assert "live-system-token" in names
+        # Expired tokens the user created are still listed (the Console's
+        # "Show expired" toggle relies on that).
+        assert "my-expired-token" in names
+        assert "my-own-token" in names
+
     def test_undecryptable_stored_token_is_replaced(self, client):
         """If FERNET_KEY changes, the stored token can no longer be decrypted.
         DPS requests must get a new token instead of failing."""
