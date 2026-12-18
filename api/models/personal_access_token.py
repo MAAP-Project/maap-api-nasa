@@ -18,6 +18,17 @@ class PersonalAccessToken(Base):
     created_at = db.Column(db.DateTime(timezone=True), nullable=False,
                            default=lambda: datetime.now(timezone.utc))
     revoked_at = db.Column(db.DateTime(timezone=True))
+    # Fernet-encrypted raw token. Only set for system-issued tokens (the DPS
+    # job token) that the API must be able to hand back on reuse; user-created
+    # tokens store the hash only.
+    token_encrypted = db.Column(db.String())
+
+    @property
+    def system_issued(self):
+        """True for tokens the API issued itself (today: the DPS job token)
+        rather than ones a user created. Inferred from token_encrypted, which
+        only system-issued tokens set; there is no dedicated column yet."""
+        return self.token_encrypted is not None
 
     @property
     def is_active(self):

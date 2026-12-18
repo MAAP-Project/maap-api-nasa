@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 
 import hashlib
 import requests
+from sqlalchemy import or_
 from flask import request
 from flask_api import status
 from flask_restx import Resource
@@ -11,7 +12,8 @@ from flask_restx import Resource
 import api.settings as settings
 from api import constants
 from api.restplus import api
-from api.auth.security import get_authorized_user, login_required, verify_jwt_token
+from api.auth.security import get_authorized_user, login_required, verify_jwt_token, get_auth_header, \
+    HEADER_AUTHORIZATION, HEADER_PROXY_TICKET, HEADER_CP_TICKET
 from api.maap_database import db
 from api.models.member import Member
 from api.models.personal_access_token import PersonalAccessToken
@@ -72,17 +74,26 @@ def _is_jwt_auth():
 
     The JWT must be unexpired: the grace window for expired tokens does not
     apply here, because a personal access token minted from an expired JWT
-    would outlive that window (and can be created with no expiry at all)."""
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.lower().startswith("bearer "):
-        token = auth_header.split(" ", 1)[1]
+    would outlive that window (and can be created with no expiry at all).
+
+    Only the header that actually authenticated the request is considered
+    (get_auth_header, the same precedence login_required and
+    get_authorized_user use). Checking any other header would let a caller
+    pair someone else's non-JWT credential in one header with their own fresh
+    JWT in another, and mint a token for the other person."""
+    header_name = get_auth_header()
+    value = request.headers.get(header_name, "") if header_name else ""
+
+    if header_name == HEADER_AUTHORIZATION:
+        if not value.lower().startswith("bearer "):
+            return False
+        token = value.split(" ", 1)[1]
         return verify_jwt_token(token, allow_expired_grace=False) is not None
 
-    # proxy-ticket or cpticket with jwt: prefix
-    for header_name in ("proxy-ticket", "cpticket"):
-        value = request.headers.get(header_name, "")
-        if value.lower().startswith("jwt:"):
-            return verify_jwt_token(value, allow_expired_grace=False) is not None
+    if header_name in (HEADER_PROXY_TICKET, HEADER_CP_TICKET):
+        if not value.lower().startswith("jwt:"):
+            return False
+        return verify_jwt_token(value, allow_expired_grace=False) is not None
 
     return False
 
@@ -175,10 +186,17 @@ def _list_tokens_for_user(user_identifier, user_origin=None, check_member=False)
     size = request.args.get("size", 20, type=int)
     size = min(size, 100)
 
+    # Expired system-issued tokens (the DPS job token) are left out: they are
+    # rolled over and pruned by the API, so an expired one is only noise to
+    # the user. Expired user-created tokens are still listed.
+    now = datetime.now(timezone.utc)
     query = (
         db.session.query(PersonalAccessToken)
         .filter_by(user_identifier=user_identifier)
         .filter(PersonalAccessToken.revoked_at.is_(None))
+        .filter(or_(PersonalAccessToken.token_encrypted.is_(None),
+                    PersonalAccessToken.expires_at.is_(None),
+                    PersonalAccessToken.expires_at > now))
         .order_by(PersonalAccessToken.created_at.desc())
     )
     if user_origin is not None:
@@ -194,6 +212,7 @@ def _list_tokens_for_user(user_identifier, user_origin=None, check_member=False)
             "expires_at": t.expires_at.isoformat() if t.expires_at else None,
             "created_at": t.created_at.isoformat() if t.created_at else None,
             "is_active": t.is_active,
+            "system_issued": t.system_issued,
         }
         for t in tokens
     ]
@@ -378,6 +397,7 @@ def _list_esa_tokens(user_identifier):
             "expires_at": t.get("expires_at"),
             "created_at": _created_at(t),
             "is_active": t.get("is_active", True),
+            "system_issued": False,
         }
         for t in esa_tokens
     ]

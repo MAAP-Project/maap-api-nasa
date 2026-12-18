@@ -12,20 +12,19 @@ from api.restplus import api
 import api.settings as settings
 from api import constants
 from api.auth.security import get_authorized_user, login_required, valid_dps_request, edl_federated_request, \
-    is_service_request
+    is_service_request, is_dps_service_request
 from api.auth.cas_auth import get_urs_token
 from api.maap_database import db
 from api.models.member import Member as Member_db
-from api.models.member_session import MemberSession as MemberSession_db
 from api.models.member_secret import MemberSecret as MemberSecret_db
 from api.schemas.member_schema import MemberSchema
-from api.schemas.member_session_schema import MemberSessionSchema
 from api.utils.security_utils import validate_ssh_key_file, sanitize_filename, InvalidFileTypeError, FileSizeTooLargeError, EmptyFileError, ExternalServiceError, AuthenticationError
 from api.utils.email_util import send_user_status_update_active_user_email, \
     send_user_status_update_suspended_user_email, send_user_status_change_email, \
     send_welcome_email, build_welcome_email_draft, get_welcome_email_cc
 from api.utils.member_util import determine_initial_status, notify_new_member
 from api.utils.member_log_util import record_member_change, role_name, org_names_csv
+from api.utils.dps_token_util import get_or_create_dps_token
 from api.models.organization_membership import OrganizationMembership
 from api.models.member_log import MemberLog
 from api.models.member_log_change import MemberLogChange
@@ -83,15 +82,25 @@ def _member_update_access(key):
 
     A member may only update their own record. Admins, and the trusted
     service-to-service callers (CAS secret key / DPS token), may update any
-    member. Returns (allowed, is_admin)."""
+    member.
+
+    Roles are narrower: only an admin member or the CAS secret key may assign
+    them. The DPS machine token may not, because it is present on DPS workers,
+    where it is far more exposed than the CAS secret, and DPS has no reason to
+    change anyone's role.
+
+    Returns (allowed, can_assign_roles)."""
     authorized_user = get_authorized_user()
-    is_admin = is_service_request() or \
-        (authorized_user is not None and authorized_user.role_id == Role.ROLE_ADMIN)
+    is_admin_member = authorized_user is not None and authorized_user.role_id == Role.ROLE_ADMIN
     is_self = authorized_user is not None and authorized_user.username == key
-    return is_admin or is_self, is_admin
+    service_request = is_service_request()
+
+    allowed = service_request or is_admin_member or is_self
+    can_assign_roles = is_admin_member or (service_request and not is_dps_service_request())
+    return allowed, can_assign_roles
 
 
-def _requested_role_id(req_data, member, is_admin):
+def _requested_role_id(req_data, member, can_assign_roles):
     """Resolve the role a member update should leave `member` with.
 
     Roles are assigned by admins only; a non-admin can never change a role,
@@ -107,7 +116,7 @@ def _requested_role_id(req_data, member, is_admin):
         return None, err_response("role_id must be an integer.")
     if new_role_id == member.role_id:
         return new_role_id, None
-    if not is_admin:
+    if not can_assign_roles:
         return None, err_response("Only an admin can change a member's role.", status.HTTP_403_FORBIDDEN)
     if new_role_id not in (Role.ROLE_GUEST, Role.ROLE_MEMBER, Role.ROLE_ADMIN):
         return None, err_response("role_id is not a valid role.")
@@ -146,21 +155,17 @@ class Member(Resource):
         result = json.loads(member_schema.dumps(member))
 
         # If the request originates from the logged-in user or DPS worker,
-        # include additional profile information belonging to the user.
-        # This includes the member's session credential, so the comparison
-        # must be against the *authenticated caller*, never the looked-up row.
-        include_private = valid_dps_request()
+        # include additional profile information belonging to the user. The
+        # comparison must be against the *authenticated caller*, never the
+        # looked-up row.
+        is_dps_request = valid_dps_request()
+        include_private = is_dps_request
         if not include_private:
             authorized_user = get_authorized_user()
             include_private = authorized_user is not None and authorized_user.username == member.username
 
         if include_private:
-            pgt_ticket = db.session \
-                .query(MemberSession_db) \
-                .with_entities(MemberSession_db.session_key) \
-                .filter_by(member_id=member_id) \
-                .order_by(MemberSession_db.id.desc()) \
-                .first()
+            member_email = member.email
 
             cols = [
                 Member_db.public_ssh_key_name,
@@ -170,13 +175,24 @@ class Member(Resource):
             member = db.session \
                 .query(Member_db) \
                 .with_entities(*cols) \
-                .filter_by(username=member.username) \
+                .filter_by(username=key) \
                 .first()
 
-            member_session_schema = MemberSessionSchema()
-            pgt_result = json.loads(member_session_schema.dumps(pgt_ticket))
             member_ssh_info_result = json.loads(member_schema.dumps(member))
-            result = json.loads(json.dumps(dict(result.items() | pgt_result.items() | member_ssh_info_result.items())))
+            result = json.loads(json.dumps(dict(result.items() | member_ssh_info_result.items())))
+
+            if is_dps_request:
+                # A DPS worker is bootstrapping a job for this user. Hand it the
+                # user's system-issued DPS token (a long-lived personal access
+                # token, reused across jobs and rolled over by the API) rather
+                # than the user's latest interactive session token, which is a
+                # short-lived Keycloak JWT that would expire before the job runs.
+                result['session_key'] = get_or_create_dps_token(member_email)
+            # Nobody else is given a session_key, not even the member reading
+            # their own record: the stored session is a Keycloak JWT, and
+            # returning it would let a weaker credential (a DPS job token, a
+            # personal access token, an expired JWT inside the grace window)
+            # be traded for one that can mint personal access tokens.
 
         result['organizations'] = get_member_organizations(member_id)
 
@@ -301,7 +317,7 @@ class Member(Resource):
         if not isinstance(req_data, dict):
             return err_response("Valid JSON body object required.")
 
-        allowed, is_admin = _member_update_access(key)
+        allowed, can_assign_roles = _member_update_access(key)
         if not allowed:
             return err_response("You are not authorized to update this member.", status.HTTP_403_FORBIDDEN)
 
@@ -310,7 +326,7 @@ class Member(Resource):
         if member is None:
             return err_response(msg="No member found with username " + key)
 
-        new_role_id, role_error = _requested_role_id(req_data, member, is_admin)
+        new_role_id, role_error = _requested_role_id(req_data, member, can_assign_roles)
         if role_error is not None:
             return role_error
 
@@ -668,18 +684,10 @@ class Self(Resource):
             .filter_by(username=authorized_user.username) \
             .first()
 
-        pgt_ticket = db.session \
-            .query(MemberSession_db) \
-            .with_entities(MemberSession_db.session_key) \
-            .filter_by(member_id=member.id) \
-            .order_by(MemberSession_db.id.desc()) \
-            .first()
-
-        member_session_schema = MemberSessionSchema()
+        # The stored session credential (session_key) is deliberately not
+        # returned here; see the note in GET /members/<username>.
         member_schema = MemberSchema()
-        pgt_result = json.loads(member_session_schema.dumps(pgt_ticket))
-        member_result = json.loads(member_schema.dumps(member))
-        result = json.loads(json.dumps(dict(member_result.items() | pgt_result.items())))
+        result = json.loads(member_schema.dumps(member))
 
         if 'proxy-ticket' in request.headers or 'cpticket' in request.headers:
             result['organizations'] = get_member_organizations(member.id)

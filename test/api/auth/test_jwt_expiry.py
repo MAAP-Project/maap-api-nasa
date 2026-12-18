@@ -149,7 +149,8 @@ class TestGraceWindowEndToEnd:
         from api.models.role import Role
 
         def clean():
-            db.session.query(PersonalAccessToken).filter_by(user_identifier="jdoe@example.org").delete()
+            db.session.query(PersonalAccessToken).filter(PersonalAccessToken.user_identifier.in_(
+                ["jdoe@example.org", "victim@example.org"])).delete(synchronize_session=False)
             db.session.query(MemberSession).delete()
             db.session.query(Member).delete()
             db.session.commit()
@@ -211,3 +212,62 @@ class TestGraceWindowEndToEnd:
     def test_unexpired_token_can_mint_a_personal_access_token(self, keys, client):
         resp = self._create_token(client, {"Authorization": f"Bearer {_token(keys[0])}"})
         assert resp.status_code == 201
+
+    def test_unexpired_token_can_mint_via_proxy_ticket(self, keys, client):
+        resp = self._create_token(client, {"proxy-ticket": "jwt:" + _token(keys[0])})
+        assert resp.status_code == 201
+
+    def _victim_with_personal_access_token(self):
+        """Another active member, plus a personal access token of theirs that
+        the caller (jdoe) has somehow obtained, e.g. a DPS job token."""
+        import hashlib
+        from datetime import datetime
+
+        from api import constants
+        from api.maap_database import db
+        from api.models.member import Member
+        from api.models.personal_access_token import PersonalAccessToken
+        from api.models.role import Role
+
+        db.session.add(Member(username="victim", email="victim@example.org",
+                              first_name="V", last_name="Ictim",
+                              role_id=Role.ROLE_MEMBER, status=constants.STATUS_ACTIVE,
+                              creation_date=datetime.utcnow()))
+        raw = "victims-personal-access-token"
+        db.session.add(PersonalAccessToken(user_identifier="victim@example.org",
+                                           user_origin="test", token_name="victims",
+                                           token_hash=hashlib.sha256(raw.encode()).hexdigest()))
+        db.session.commit()
+        return raw
+
+    def _tokens_owned_by(self, email):
+        from api.maap_database import db
+        from api.models.personal_access_token import PersonalAccessToken
+        return db.session.query(PersonalAccessToken).filter_by(user_identifier=email).count()
+
+    @pytest.mark.parametrize("identity_header", ["proxy-ticket", "cpticket"])
+    def test_own_jwt_in_another_header_cannot_mint_for_someone_else(self, keys, client, identity_header):
+        # The request authenticates as the victim (proxy-ticket / cpticket win
+        # over Authorization). The caller's own fresh JWT in Authorization
+        # must not make that count as JWT authentication.
+        victims_token = self._victim_with_personal_access_token()
+        resp = self._create_token(client, {identity_header: victims_token,
+                                           "Authorization": f"Bearer {_token(keys[0])}"})
+        assert resp.status_code == 403
+        assert self._tokens_owned_by("victim@example.org") == 1  # only the pre-existing one
+        assert self._tokens_owned_by("jdoe@example.org") == 0
+
+    def test_own_jwt_in_another_header_cannot_revoke_for_someone_else(self, keys, client):
+        from api.maap_database import db
+        from api.models.personal_access_token import PersonalAccessToken
+
+        victims_token = self._victim_with_personal_access_token()
+        token_id = db.session.query(PersonalAccessToken).filter_by(
+            user_identifier="victim@example.org").first().token_id
+        resp = client.delete(f"/api/gateway/members/self/tokens/{token_id}",
+                             headers={"proxy-ticket": victims_token,
+                                      "Authorization": f"Bearer {_token(keys[0])}"})
+        assert resp.status_code == 403
+        db.session.expire_all()
+        assert db.session.query(PersonalAccessToken).filter_by(
+            token_id=token_id).first().revoked_at is None
