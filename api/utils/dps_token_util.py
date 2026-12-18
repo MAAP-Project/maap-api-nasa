@@ -32,7 +32,7 @@ from api.models.personal_access_token import PersonalAccessToken
 
 log = logging.getLogger(__name__)
 
-DPS_TOKEN_NAME = "DPS job token (system-issued)"
+DPS_TOKEN_NAME = "DPS job token"
 
 # Prefix on every system-issued job token, so one can be told apart at a glance
 # (in logs, in a leaked-secret report) from a user-created personal access
