@@ -128,12 +128,12 @@ def get_cwl_from_link(cwl_link):
     Fetch the CWL contents from the CWL link
     """
     try:
-        response = requests.get(cwl_link)
+        response = requests.get(cwl_link, timeout=settings.REQUESTS_TIMEOUT_SECONDS)
         response.raise_for_status()
         cwl_text = response.text
 
     except requests.exceptions.HTTPError as e:
-        status_code = e.response.status_code if e.response else "Unknown"
+        status_code = e.response.status_code if e.response is not None else "Unknown"
         raise ValueError(f"Unable to access CWL from the provided href. HTTP {status_code}: {str(e)}")
     except requests.exceptions.RequestException as e:
         raise ValueError(f"Unable to access CWL from the provided href. {str(e)}")
