@@ -140,6 +140,23 @@ def get_cwl_from_link(cwl_link):
 
     return cwl_text
 
+
+def _metadata_values(values, *, keywords=False):
+    """Yield nonempty CWL names or keyword phrases in document order."""
+    if not isinstance(values, list):
+        values = [values]
+    for value in values:
+        if not keywords and isinstance(value, dict):
+            value = value.get("s:name")
+        if not isinstance(value, str):
+            continue
+        parts = value.split(",") if keywords else [value]
+        for part in parts:
+            text = " ".join(part.split())
+            if text and text.casefold() != "null":
+                yield text
+
+
 def get_cwl_metadata(cwl_text, cwl_link=None):
     """
     Fetches, parses, and extracts metadata from a CWL file. This approach avoids making
@@ -219,19 +236,16 @@ def get_cwl_metadata(cwl_text, cwl_link=None):
     git_commit_hash = re.search(r"s:commitHash:\s*(\S+)", cwl_text, re.IGNORECASE)
     git_commit_hash = git_commit_hash.group(1) if git_commit_hash else None
 
-    keywords_match = re.search(r"s:keywords:\s*(.*)", cwl_text, re.IGNORECASE)
-    keywords = keywords_match.group(1).replace(" ", "") if keywords_match else None
+    node = next((
+        item for item in cwl_dict.get("$graph", [])
+        if item.get("class") == "Workflow"
+        and item.get("id") in (workflow.id, fragment, f"#{fragment}")
+    ), cwl_dict)
 
-    try:
-        author_match = re.search(
-            r"s:author:.*?s:name:\s*(\S+)",
-            cwl_text,
-            re.DOTALL | re.IGNORECASE
-        )
-        author = author_match.group(1) if author_match else None
-    except Exception as e:
-        author = None
-        log.error(f"Failed to get author name: {e}")
+    authors = node.get("s:author", cwl_dict.get("s:author"))
+    values = node.get("s:keywords", cwl_dict.get("s:keywords"))
+    author = ", ".join(_metadata_values(authors)) or None
+    keywords = ",".join(_metadata_values(values, keywords=True)) or None
 
     # Find the CommandLineTool run by the first step of the workflow
     if workflow.steps:
