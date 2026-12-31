@@ -38,6 +38,7 @@ blueprint = flask.Blueprint('cas', __name__)
 
 PROXY_TICKET_PREFIX = "PGT-"
 JWT_TOKEN_PREFIX = "jwt:"
+INVALID_PGT_MESSAGE = "invalid proxy granting ticket"
 MEMBER_STATUS_ACTIVE = "active"
 MEMBER_STATUS_SUSPENDED = "suspended"
 
@@ -167,7 +168,7 @@ def validate_proxy(ticket, auto_create_member=False):
     if not decrypted_ticket:
         # Not a CAS ticket at all (e.g. an opaque string that does not decrypt),
         # so there is nothing for the CAS server to validate.
-        current_app.logger.debug("invalid proxy granting ticket")
+        current_app.logger.debug(INVALID_PGT_MESSAGE)
         return None
 
     cas_session = db.session.query(MemberSession).filter_by(session_key=decrypted_ticket).first()
@@ -201,7 +202,7 @@ def validate_proxy(ticket, auto_create_member=False):
             if cas_proxy_response[0]:
                 return start_member_session(cas_proxy_response, decrypted_ticket, auto_create_member)
 
-    current_app.logger.debug("invalid proxy granting ticket")
+    current_app.logger.debug(INVALID_PGT_MESSAGE)
     return None
 
 
@@ -575,5 +576,5 @@ def decrypt_proxy_ticket(ticket):
 
             return decrypted.decode("utf-8")
         except:
-            current_app.logger.debug("invalid proxy granting ticket")
+            current_app.logger.debug(INVALID_PGT_MESSAGE)
             return ''

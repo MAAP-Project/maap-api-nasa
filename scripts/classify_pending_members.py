@@ -24,9 +24,13 @@ Inputs (env vars, same names the Console BFF uses for Keycloak)
   KEYCLOAK_ADMIN_CLIENT_ID      e.g. maap-console-admin (needs view-users)
   KEYCLOAK_ADMIN_CLIENT_SECRET
 
-Usage
-  python3 scripts/classify_pending_members.py --out pending_members_classified.csv
-  python3 scripts/classify_pending_members.py --members-json members.json   # skip the API call
+Usage (the CSV goes to stdout, the summary to stderr)
+  python3 scripts/classify_pending_members.py > pending_members_classified.csv
+  python3 scripts/classify_pending_members.py --members-stdin < members.json > out.csv   # skip the API call
+
+The script takes no file paths: the report is written to stdout and a members
+dump is read from stdin, so the shell, not the script, decides which files are
+touched.
 """
 import argparse
 import csv
@@ -103,28 +107,59 @@ def kc_date(ms):
 
 
 # ---------------------------------------------------------------- classify --
+def is_pending(member):
+    return (member.get("status") or "pending") == "pending"
+
+
+def match_keycloak(member, by_username, by_email):
+    """The member's Keycloak user and how it was matched, or (None, "")."""
+    uname = (member.get("username") or "").lower()
+    email = (member.get("email") or "").lower()
+    if uname and uname in by_username:
+        return by_username[uname], "username"
+    if email and email in by_email:
+        return by_email[email], "email"
+    return None, ""
+
+
+def recommend(how, created, cutover):
+    """(recommendation, reason, note) for a member matched by `how` ("" = no match)."""
+    if how:
+        return "REVIEW", "has a Keycloak account (matched by %s)" % how, ""
+    if not created:
+        note = "unparseable creation date"
+    elif created >= cutover:
+        note = "member created after the Keycloak cutover"
+    else:
+        note = ""
+    return "DECLINE", "no Keycloak account", note
+
+
+def keycloak_columns(kc, how):
+    """The Keycloak half of a report row; blank where there is no match."""
+    found = kc is not None
+    kc = kc or {}
+    attrs = kc.get("attributes") or {}
+    return {
+        "in_keycloak": "yes" if found else "no",
+        "kc_match": how,
+        "kc_username": kc.get("username", ""),
+        "kc_email": kc.get("email", ""),
+        "kc_created": kc_date(kc.get("createdTimestamp")),
+        "kc_enabled": str(bool(kc.get("enabled"))).lower() if found else "",
+        "kc_email_verified": str(bool(kc.get("emailVerified"))).lower() if found else "",
+        **{"kc_" + a: " | ".join(attrs.get(a, [])) for a in REGISTRATION_ATTRS},
+    }
+
+
 def classify(members, by_username, by_email, cutover):
     rows = []
     for m in members:
-        if (m.get("status") or "pending") != "pending":
+        if not is_pending(m):
             continue
-        uname = (m.get("username") or "").lower()
-        email = (m.get("email") or "").lower()
-        kc, how = None, ""
-        if uname and uname in by_username:
-            kc, how = by_username[uname], "username"
-        elif email and email in by_email:
-            kc, how = by_email[email], "email"
-
+        kc, how = match_keycloak(m, by_username, by_email)
         created = parse_member_date(m.get("creation_date") or "")
-        if kc is not None:
-            rec, reason, note = "REVIEW", "has a Keycloak account (matched by %s)" % how, ""
-        else:
-            rec, reason = "DECLINE", "no Keycloak account"
-            note = ("member created after the Keycloak cutover" if created and created >= cutover
-                    else "" if created else "unparseable creation date")
-
-        attrs = (kc or {}).get("attributes") or {}
+        rec, reason, note = recommend(how, created, cutover)
         rows.append({
             "recommendation": rec,
             "reason": reason,
@@ -134,14 +169,7 @@ def classify(members, by_username, by_email, cutover):
             "first_name": m.get("first_name"),
             "last_name": m.get("last_name"),
             "member_created": created.strftime("%Y-%m-%d") if created else m.get("creation_date"),
-            "in_keycloak": "yes" if kc else "no",
-            "kc_match": how,
-            "kc_username": (kc or {}).get("username", ""),
-            "kc_email": (kc or {}).get("email", ""),
-            "kc_created": kc_date((kc or {}).get("createdTimestamp")),
-            "kc_enabled": "" if kc is None else str(bool(kc.get("enabled"))).lower(),
-            "kc_email_verified": "" if kc is None else str(bool(kc.get("emailVerified"))).lower(),
-            **{"kc_" + a: " | ".join(attrs.get(a, [])) for a in REGISTRATION_ATTRS},
+            **keycloak_columns(kc, how),
         })
     order = {"DECLINE": 0, "REVIEW": 1}
     rows.sort(key=lambda r: (order[r["recommendation"]], r["username"] or ""))
@@ -150,21 +178,20 @@ def classify(members, by_username, by_email, cutover):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", default="-", help="CSV path (default: stdout)")
-    ap.add_argument("--members-json", help="read members from this GET /members dump instead of the API")
+    ap.add_argument("--members-stdin", action="store_true",
+                    help="read members from a GET /members dump on stdin instead of calling the API")
     ap.add_argument("--cutover", default=DEFAULT_CUTOVER, help="Keycloak cutover date, YYYY-MM-DD")
     args = ap.parse_args()
 
     cutover = datetime.strptime(args.cutover, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     env = os.environ.get
 
-    if args.members_json:
-        with open(args.members_json, encoding="utf-8") as f:
-            members = json.load(f)
+    if args.members_stdin:
+        members = json.load(sys.stdin)
     else:
         pat = env("MAAP_PAT")
         if not pat:
-            sys.exit("MAAP_PAT (admin personal access token) is required, or pass --members-json")
+            sys.exit("MAAP_PAT (admin personal access token) is required, or pass --members-stdin")
         members = fetch_members(env("MAAP_API_URL", "https://api.maap-project.org/api"), pat)
 
     kc_base = (env("KEYCLOAK_URL") or "").rstrip("/")
@@ -176,14 +203,13 @@ def main():
 
     rows = classify(members, by_username, by_email, cutover)
 
-    out = sys.stdout if args.out == "-" else open(args.out, "w", newline="", encoding="utf-8")
-    with out:
-        if rows:
-            w = csv.DictWriter(out, fieldnames=list(rows[0].keys()))
-            w.writeheader()
-            w.writerows(rows)
+    if rows:
+        w = csv.DictWriter(sys.stdout, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+        sys.stdout.flush()
 
-    pending = sum(1 for m in members if (m.get("status") or "pending") == "pending")
+    pending = sum(1 for m in members if is_pending(m))
     counts = {k: sum(1 for r in rows if r["recommendation"] == k) for k in ("DECLINE", "REVIEW")}
     after = sum(1 for r in rows if r["note"].startswith("member created after"))
     print(f"members: {len(members)} total, {pending} pending; keycloak users: {len(users)}", file=sys.stderr)

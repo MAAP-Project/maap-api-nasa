@@ -301,7 +301,8 @@ def cmr_error_response(status_code, message):
         body = ('CMR Error <?xml version="1.0" encoding="UTF-8"?>'
                 '<errors><error>{}</error></errors>').format(_xml_escape(message))
         return body, status_code, {'Content-Type': 'application/xml'}
-    return {'errors': [message]}, status_code
+    # No extra headers: Flask-RESTX sets the JSON content type itself.
+    return {'errors': [message]}, status_code, {}
 
 
 def _xml_escape(text):

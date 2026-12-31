@@ -593,7 +593,7 @@ class MemberWelcomeEmail(Resource):
         try:
             send_welcome_email(member, proxied_url(request), subject=subject, body=body)
         except Exception as e:
-            app.logger.error(f"Failed to send welcome email to {member.email} ({member.username}): {e}")
+            app.logger.exception("Failed to send welcome email to %s (%s)", member.email, member.username)
             return err_response("The welcome email could not be sent: " + (str(e) or e.__class__.__name__),
                                 code=status.HTTP_502_BAD_GATEWAY)
 
@@ -605,9 +605,9 @@ class MemberWelcomeEmail(Resource):
                                  "No", "Yes", comment)
         try:
             db.session.commit()
-        except Exception as e:
+        except Exception:
             db.session.rollback()
-            app.logger.error(f"Failed to record welcome email for member {member.id}: {e}")
+            app.logger.exception("Failed to record welcome email for member %s", member.id)
             raise
 
         return {

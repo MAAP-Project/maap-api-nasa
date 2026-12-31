@@ -179,80 +179,19 @@ def _workspace_paths(workspace_bucket, username):
     ]
 
 
-def build_user_s3_policy(workspace_bucket, username, user_id):
-    """
-    Build an IAM policy document and list of authorized S3 paths for a user.
-    Includes the user's workspace paths (private folder, shared folder, the
-    read-only shared root and the read-only triaged jobs folder) plus any
-    custom org-level S3 access.
+def _authorized_path(bucket, prefix, path_type, readonly):
+    """One entry of the authorized S3 paths list returned to the caller."""
+    return {
+        "bucket": bucket,
+        "prefix": prefix,
+        "uri": f"s3://{bucket}/{prefix}" if prefix else f"s3://{bucket}",
+        "type": path_type,
+        "access": "read_only" if readonly else "read_write"
+    }
 
-    The built-in workspace paths come first in the returned list, followed by
-    org grants. Consumers should filter on the "type" field ("org" for org
-    grants) rather than relying on position.
 
-    Returns:
-        tuple: (policy_json_string, authorized_s3_paths_list)
-    """
-    # STS caps the AssumeRole inline session policy at 2048 chars. Emitting two
-    # statements per grant (as before) blew that limit for users with several
-    # org grants, 500ing this endpoint. Instead, group resources that share an
-    # action set / list condition into a single statement each. This is
-    # semantically identical (a union of the same Allows) but far more compact.
-    rw_object_resources = []
-    ro_object_resources = []
-    list_plain_resources = []   # ListBucket, no prefix condition
-    list_prefixed = {}          # bucket -> prefix conditions
-
-    authorized_s3_paths = []
-
-    workspace_paths = _workspace_paths(workspace_bucket, username)
-    workspace_prefixes = [prefix for _, prefix, _, _ in workspace_paths]
-    for bucket, prefix, path_type, readonly in workspace_paths:
-        resource_arn = f"arn:aws:s3:::{bucket}/{prefix}/*"
-        if readonly:
-            ro_object_resources.append(resource_arn)
-        else:
-            rw_object_resources.append(resource_arn)
-        # A ListBucket condition on a parent prefix (e.g. "shared/*") already
-        # covers its children (e.g. "shared/{username}/*"); skip those to keep
-        # the policy under the STS size cap.
-        if not any(prefix.startswith(f"{parent}/") for parent in workspace_prefixes):
-            list_prefixed.setdefault(bucket, []).append(f"{prefix}/*")
-
-        authorized_s3_paths.append({
-            "bucket": bucket,
-            "prefix": prefix,
-            "uri": f"s3://{bucket}/{prefix}",
-            "type": path_type,
-            "access": "read_only" if readonly else "read_write"
-        })
-
-    custom_access = get_user_s3_access(user_id)
-    for entry in custom_access:
-        bucket = entry['bucket_name']
-        prefix = entry['bucket_prefix']
-        readonly = entry.get('readonly', False)
-        resource_path = f"{bucket}/{prefix}/*" if prefix else f"{bucket}/*"
-        resource_arn = f"arn:aws:s3:::{resource_path}"
-
-        if readonly:
-            ro_object_resources.append(resource_arn)
-        else:
-            rw_object_resources.append(resource_arn)
-
-        if prefix:
-            list_prefixed.setdefault(bucket, []).append(f"{prefix}/*")
-        else:
-            list_plain_resources.append(f"arn:aws:s3:::{bucket}")
-
-        authorized_s3_paths.append({
-            "bucket": bucket,
-            "prefix": prefix,
-            "uri": f"s3://{bucket}/{prefix}" if prefix else f"s3://{bucket}",
-            "type": "org",
-            "access": "read_only" if readonly else "read_write"
-        })
-
+def _policy_statements(rw_object_resources, ro_object_resources, list_plain_resources, list_prefixed):
+    """Group the collected resources into as few IAM statements as possible."""
     # Statements deliberately omit the optional "Sid" field: each one costs
     # ~25 bytes against the 2048-char cap and buys nothing at evaluation time.
     statements = []
@@ -285,6 +224,66 @@ def build_user_s3_policy(workspace_bucket, username, user_id):
                 }
             }
         })
+    return statements
+
+
+def build_user_s3_policy(workspace_bucket, username, user_id):
+    """
+    Build an IAM policy document and list of authorized S3 paths for a user.
+    Includes the user's workspace paths (private folder, shared folder, the
+    read-only shared root and the read-only triaged jobs folder) plus any
+    custom org-level S3 access.
+
+    The built-in workspace paths come first in the returned list, followed by
+    org grants. Consumers should filter on the "type" field ("org" for org
+    grants) rather than relying on position.
+
+    Returns:
+        tuple: (policy_json_string, authorized_s3_paths_list)
+    """
+    # STS caps the AssumeRole inline session policy at 2048 chars. Emitting two
+    # statements per grant (as before) blew that limit for users with several
+    # org grants, 500ing this endpoint. Instead, group resources that share an
+    # action set / list condition into a single statement each. This is
+    # semantically identical (a union of the same Allows) but far more compact.
+
+    # Object ARNs, keyed by whether the grant is read-only.
+    object_resources = {False: [], True: []}
+    list_plain_resources = []   # ListBucket, no prefix condition
+    list_prefixed = {}          # bucket -> prefix conditions
+
+    authorized_s3_paths = []
+
+    workspace_paths = _workspace_paths(workspace_bucket, username)
+    workspace_prefixes = [prefix for _, prefix, _, _ in workspace_paths]
+    for bucket, prefix, path_type, readonly in workspace_paths:
+        object_resources[readonly].append(f"arn:aws:s3:::{bucket}/{prefix}/*")
+        # A ListBucket condition on a parent prefix (e.g. "shared/*") already
+        # covers its children (e.g. "shared/{username}/*"); skip those to keep
+        # the policy under the STS size cap.
+        if not any(prefix.startswith(f"{parent}/") for parent in workspace_prefixes):
+            list_prefixed.setdefault(bucket, []).append(f"{prefix}/*")
+
+        authorized_s3_paths.append(_authorized_path(bucket, prefix, path_type, readonly))
+
+    custom_access = get_user_s3_access(user_id)
+    for entry in custom_access:
+        bucket = entry['bucket_name']
+        prefix = entry['bucket_prefix']
+        # bool(): the dict is keyed on True/False, and the stored value may be None.
+        readonly = bool(entry.get('readonly', False))
+
+        if prefix:
+            object_resources[readonly].append(f"arn:aws:s3:::{bucket}/{prefix}/*")
+            list_prefixed.setdefault(bucket, []).append(f"{prefix}/*")
+        else:
+            object_resources[readonly].append(f"arn:aws:s3:::{bucket}/*")
+            list_plain_resources.append(f"arn:aws:s3:::{bucket}")
+
+        authorized_s3_paths.append(_authorized_path(bucket, prefix, "org", readonly))
+
+    statements = _policy_statements(
+        object_resources[False], object_resources[True], list_plain_resources, list_prefixed)
 
     # Compact separators (no whitespace) — every byte counts against the 2048 cap.
     policy = json.dumps(
