@@ -51,7 +51,7 @@ def _get_jwks_client():
 # them working while bounding a token's life, instead of the earlier behaviour
 # of accepting expired tokens forever. Remove it (pass allow_expired_grace=False
 # everywhere) once the hub issues workspaces a personal access token.
-JWT_EXPIRED_GRACE_SECONDS = 10 * 24 * 60 * 60  # 10 days
+JWT_EXPIRED_GRACE_SECONDS = 15 * 24 * 60 * 60  # 15 days
 
 HEADER_PROXY_TICKET = "proxy-ticket"
 THIRD_PARTY_AUTH_HEADER_GITLAB = "X-Gitlab-Token"

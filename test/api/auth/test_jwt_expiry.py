@@ -49,17 +49,17 @@ class TestVerifyJwtToken:
     def test_jwt_prefix_is_accepted(self, keys, jwks):
         assert security.verify_jwt_token("jwt:" + _token(keys[0])) is not None
 
-    def test_grace_window_is_ten_days(self):
-        assert security.JWT_EXPIRED_GRACE_SECONDS == 10 * 86400
+    def test_grace_window_is_fifteen_days(self):
+        assert security.JWT_EXPIRED_GRACE_SECONDS == 15 * 86400
 
     def test_recently_expired_token_is_accepted(self, keys, jwks):
         assert security.verify_jwt_token(_token(keys[0], exp_offset=-60)) is not None
 
     def test_token_expired_inside_grace_window_is_accepted(self, keys, jwks):
-        assert security.verify_jwt_token(_token(keys[0], exp_offset=-(10 * 86400 - 60))) is not None
+        assert security.verify_jwt_token(_token(keys[0], exp_offset=-(15 * 86400 - 60))) is not None
 
     def test_token_expired_past_grace_window_is_rejected(self, keys, jwks):
-        assert security.verify_jwt_token(_token(keys[0], exp_offset=-(10 * 86400 + 60))) is None
+        assert security.verify_jwt_token(_token(keys[0], exp_offset=-(15 * 86400 + 60))) is None
 
     def test_long_expired_token_is_rejected(self, keys, jwks):
         assert security.verify_jwt_token(_token(keys[0], exp_offset=-365 * 86400)) is None
@@ -194,7 +194,7 @@ class TestGraceWindowEndToEnd:
         assert resp.status_code == 200
 
     def test_token_past_grace_is_unauthorized(self, keys, client):
-        expired = "jwt:" + _token(keys[0], exp_offset=-11 * 86400)
+        expired = "jwt:" + _token(keys[0], exp_offset=-16 * 86400)
         resp = client.get("/api/members/self", headers={"proxy-ticket": expired})
         assert resp.status_code == 401
 
