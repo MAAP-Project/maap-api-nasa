@@ -40,7 +40,7 @@ class Organizations(Resource):
         return orgs
 
     @api.doc(security='ApiKeyAuth')
-    @login_required()
+    @login_required(role=Role.ROLE_ADMIN)
     def post(self):
         """
         Create new organization
@@ -93,7 +93,7 @@ class Organization(Resource):
         return result
 
     @api.doc(security='ApiKeyAuth')
-    @login_required()
+    @login_required(role=Role.ROLE_ADMIN)
     def put(self, org_id):
 
         """
@@ -124,7 +124,7 @@ class Organization(Resource):
 
 
     @api.doc(security='ApiKeyAuth')
-    @login_required()
+    @login_required(role=Role.ROLE_ADMIN)
     def delete(self, org_id):
         """
         Delete organization

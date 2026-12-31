@@ -1,4 +1,7 @@
 import hashlib
+import hmac
+import threading
+import time
 from functools import wraps
 import requests
 from flask import request, abort
@@ -13,6 +16,42 @@ from api.models.personal_access_token import PersonalAccessToken
 from api.models.role import Role
 import jwt
 from jwt import PyJWKClient
+
+# One JWKS client per worker process, created lazily on first use.
+# PyJWKClient caches the fetched key set (lifespan 300 s) and refetches once if
+# a token's `kid` is unknown, so key rotation is handled. The previous code
+# created a new instance per request, which started with an empty cache and
+# paid a full TCP+TLS round trip to Keycloak (~200 ms) on every
+# JWT-authenticated call, and inherited pyjwt's 30 s default timeout.
+# Lazy construction keeps import working when KEYCLOAK_* is unset (tests,
+# local dev): newer pyjwt validates the URI scheme in the constructor.
+_jwks_client = None
+_jwks_client_lock = threading.Lock()
+
+
+def _get_jwks_client():
+    global _jwks_client
+    if _jwks_client is None:
+        with _jwks_client_lock:
+            if _jwks_client is None:
+                _jwks_client = PyJWKClient(
+                    settings.KEYCLOAK_JWKS_URL,
+                    cache_jwk_set=True,
+                    lifespan=300,
+                    timeout=settings.REQUESTS_TIMEOUT_SECONDS,
+                )
+    return _jwks_client
+
+
+# How long after its `exp` a Keycloak JWT is still accepted for ordinary API
+# access. TEMPORARY: JupyterHub hands each workspace (and its s3fs sidecar) the
+# ID token from the user's last hub login as MAAP_PGT and never refreshes it,
+# so workspaces present tokens that expired minutes after login. Strict
+# expiration broke bucket mounts and workspace API calls. This window keeps
+# them working while bounding a token's life, instead of the earlier behaviour
+# of accepting expired tokens forever. Remove it (pass allow_expired_grace=False
+# everywhere) once the hub issues workspaces a personal access token.
+JWT_EXPIRED_GRACE_SECONDS = 15 * 24 * 60 * 60  # 15 days
 
 HEADER_PROXY_TICKET = "proxy-ticket"
 THIRD_PARTY_AUTH_HEADER_GITLAB = "X-Gitlab-Token"
@@ -39,14 +78,14 @@ def get_authorized_user():
 
                 return _member
             else:
-                member_session = validate_proxy(auth_header_value)
-                if member_session is not None:
-                    return member_session.member
-
-                # Not a valid proxy ticket — try as a personal access token
+                # Personal access tokens are checked before CAS (see login_required).
                 _member = validate_personal_access_token(auth_header_value)
                 if _member is not None:
                     return _member
+
+                member_session = validate_proxy(auth_header_value)
+                if member_session is not None:
+                    return member_session.member
         elif auth_header_name == HEADER_AUTHORIZATION:
             if auth_header_value and auth_header_value.lower().startswith('bearer '):
                 token = auth_header_value.split(" ")[1]
@@ -172,24 +211,19 @@ def login_required(role=Role.ROLE_GUEST):
                         _authorize_jwt_member(decoded, auth_header_value, role)
                         return wrapped_function(*args, **kwargs)
                     
+                    # Personal access tokens are checked before CAS so that PAT
+                    # authentication never depends on the CAS server being
+                    # reachable (validate_proxy makes a network call to CAS).
+                    _member = validate_personal_access_token(auth_header_value)
+                    if _member is not None:
+                        if _member.role_id is not None and _member.role_id >= role:
+                            return wrapped_function(*args, **kwargs)
+                        raise AuthenticationError("Insufficient permissions.")
+
                     member_session = validate_proxy(auth_header_value) # Can raise Auth/ExternalServiceError
                     if member_session is not None and member_session.member.role_id >= role:
                         return wrapped_function(*args, **kwargs)
                     elif member_session is not None: # Valid proxy ticket, but insufficient role
-                        raise AuthenticationError("Insufficient permissions.")
-
-                    # Not a valid proxy ticket — try as a personal access token
-                    _member = validate_personal_access_token(auth_header_value)
-                    if _member is not None and _member.role_id >= role:
-                        return wrapped_function(*args, **kwargs)
-                    elif member_session is not None: # Valid proxy ticket, but insufficient role
-                        raise AuthenticationError("Insufficient permissions.")
-
-                    # Not a valid proxy ticket — try as a personal access token
-                    _member = validate_personal_access_token(auth_header_value)
-                    if _member is not None and _member.role_id >= role:
-                        return wrapped_function(*args, **kwargs)
-                    elif _member is not None:
                         raise AuthenticationError("Insufficient permissions.")
 
                     raise AuthenticationError("Invalid session or insufficient permissions.")
@@ -227,7 +261,7 @@ def login_required(role=Role.ROLE_GUEST):
 
                 elif auth_header_name == HEADER_CAS_AUTHORIZATION:
                     # Validate CAS SECRET KEY
-                    is_valid = bool(auth_header_value == settings.CAS_SECRET_KEY)
+                    is_valid = _matches_secret(auth_header_value, settings.CAS_SECRET_KEY)
                     if not is_valid:
                         raise AuthenticationError("Invalid CAS secret key.")
                     else:
@@ -266,10 +300,42 @@ def login_required(role=Role.ROLE_GUEST):
         return wrap
     return login_required_outer
 
+def _matches_secret(supplied, configured):
+    """Constant-time comparison of a caller-supplied value against a configured
+    shared secret. An unset/empty configured secret never matches: both
+    CAS_SECRET_KEY and DPS_MACHINE_TOKEN default to '', and a plain equality
+    check would let an empty header value authenticate as a trusted service."""
+    if not configured or not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), configured.encode("utf-8"))
+
+
 def valid_dps_request():
-    if HEADER_DPS_TOKEN in request.headers:
-        return settings.DPS_MACHINE_TOKEN == request.headers[HEADER_DPS_TOKEN]
+    return _matches_secret(request.headers.get(HEADER_DPS_TOKEN), settings.DPS_MACHINE_TOKEN)
+
+
+def is_service_request():
+    """True when the current request is authenticated by a shared service secret
+    (CAS secret key or DPS machine token) rather than as a member.
+
+    Follows the same header precedence as login_required, so a request that
+    was authorized as a member (proxy-ticket / cpticket / Authorization) is
+    never treated as a service request. Endpoints that enforce per-member
+    ownership use this to keep the trusted service-to-service callers, for
+    which get_authorized_user() returns None, working."""
+    auth_header_name = get_auth_header()
+    if auth_header_name == HEADER_CAS_AUTHORIZATION:
+        return _matches_secret(request.headers.get(auth_header_name), settings.CAS_SECRET_KEY)
+    if auth_header_name == HEADER_DPS_TOKEN:
+        return valid_dps_request()
     return False
+
+
+def is_dps_service_request():
+    """True when the current request is authenticated by the DPS machine token
+    specifically (not as a member, and not by the CAS secret key, both of
+    which take precedence over the dps-token header)."""
+    return get_auth_header() == HEADER_DPS_TOKEN and valid_dps_request()
 
 
 def get_auth_header():
@@ -305,33 +371,38 @@ def edl_federated_request(url, stream_response=False):
     return response
 
 # --- HELPER FUNCTION TO VALIDATE JWT ---
-def verify_jwt_token(token):
+def verify_jwt_token(token, allow_expired_grace=True):
+    """Validate a Keycloak JWT and return its claims, or None if it is invalid.
+
+    Signature, audience and the presence of an `exp` claim are always
+    enforced. By default a token is still accepted for up to
+    JWT_EXPIRED_GRACE_SECONDS after it expires (see that constant for why).
+    Pass allow_expired_grace=False where an expired token must never be
+    honoured, e.g. when minting a longer-lived credential from it."""
     try:
         if token.startswith("jwt:"):
             token = token[4:]
 
-        # Fetch JWKS keys from Keycloak
-        jwks_client = PyJWKClient(settings.KEYCLOAK_JWKS_URL)
-        signing_key = jwks_client.get_signing_key_from_jwt(token)
+        # Resolve the signing key from the process-wide cached JWKS
+        signing_key = _get_jwks_client().get_signing_key_from_jwt(token)
 
-        # Decode and validate the token
-        try:
-            decoded_token = jwt_decode(token, signing_key, True)
-        except:
-            # Retry without expiration validation
-            decoded_token = jwt_decode(token, signing_key, False)
-            
-        return decoded_token
+        grace_seconds = JWT_EXPIRED_GRACE_SECONDS if allow_expired_grace else 0
+        return jwt_decode(token, signing_key, grace_seconds)
     except Exception as e:
         print("JWT validation error:", e)
         return None
 
-def jwt_decode(token, signing_key, verify_exp):
+def jwt_decode(token, signing_key, expired_grace_seconds=0):
+    # Expiration is checked here rather than by pyjwt so the grace window
+    # applies to `exp` only. (pyjwt's `leeway` would also loosen the
+    # not-before and issued-at checks.)
     decoded_token = jwt.decode(
                 token,
                 signing_key.key,
                 algorithms=["RS256"],
                 audience=settings.JWT_AUDIENCE,
-                options={"verify_exp": verify_exp}
+                options={"verify_exp": False, "require": ["exp"]}
             )
+    if time.time() > float(decoded_token["exp"]) + expired_grace_seconds:
+        raise jwt.ExpiredSignatureError("Signature has expired")
     return decoded_token

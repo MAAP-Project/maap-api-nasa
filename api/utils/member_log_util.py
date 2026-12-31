@@ -21,7 +21,8 @@ def seed_member_log_changes():
                         MemberLogChange.CHANGE_ROLE,
                         MemberLogChange.CHANGE_ORG,
                         MemberLogChange.CHANGE_SLACK,
-                        MemberLogChange.CHANGE_MAILING):
+                        MemberLogChange.CHANGE_MAILING,
+                        MemberLogChange.CHANGE_WELCOME_EMAIL):
         exists = db.session.query(MemberLogChange).filter_by(change_type=change_type).first()
         if exists is None:
             db.session.add(MemberLogChange(change_type=change_type))
@@ -36,6 +37,13 @@ def add_missing_member_columns():
     for column in ("invited_to_slack", "added_to_mailing_list"):
         db.session.execute(text(
             f"ALTER TABLE member ADD COLUMN IF NOT EXISTS {column} BOOLEAN"))
+    db.session.commit()
+
+
+def add_missing_personal_access_token_columns():
+    """Same idempotent column-add pattern for personal_access_token."""
+    db.session.execute(text(
+        "ALTER TABLE personal_access_token ADD COLUMN IF NOT EXISTS token_encrypted VARCHAR"))
     db.session.commit()
 
 
@@ -54,7 +62,8 @@ def migrate_legacy_status():
 def run_startup_tasks():
     """Column adds + reference-data seed + legacy-status backfill, called after
     create_all. Each step is independent so one failure doesn't block the rest."""
-    for step in (add_missing_member_columns, seed_member_log_changes, migrate_legacy_status):
+    for step in (add_missing_member_columns, add_missing_personal_access_token_columns,
+                 seed_member_log_changes, migrate_legacy_status):
         try:
             step()
         except Exception as e:

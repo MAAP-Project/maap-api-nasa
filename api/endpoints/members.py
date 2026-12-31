@@ -1,28 +1,30 @@
 import logging
+import threading
 from cachetools import TLRUCache, cached
 from flask_restx import Resource, reqparse
 from flask import request, jsonify, Response, current_app as app
 from flask_api import status
 from sqlalchemy.exc import SQLAlchemyError
-from werkzeug.exceptions import BadRequest, RequestEntityTooLarge, Unauthorized, ServiceUnavailable
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge, Unauthorized, ServiceUnavailable, Forbidden
 from api.utils.organization import get_member_organizations
 from api.models.role import Role
 from api.restplus import api
 import api.settings as settings
 from api import constants
-from api.auth.security import get_authorized_user, login_required, valid_dps_request, edl_federated_request
+from api.auth.security import get_authorized_user, login_required, valid_dps_request, edl_federated_request, \
+    is_service_request, is_dps_service_request
 from api.auth.cas_auth import get_urs_token
 from api.maap_database import db
 from api.models.member import Member as Member_db
-from api.models.member_session import MemberSession as MemberSession_db
 from api.models.member_secret import MemberSecret as MemberSecret_db
 from api.schemas.member_schema import MemberSchema
-from api.schemas.member_session_schema import MemberSessionSchema
-from api.utils.security_utils import validate_ssh_key_file, sanitize_filename, InvalidFileTypeError, FileSizeTooLargeError, EmptyFileError, ExternalServiceError
+from api.utils.security_utils import validate_ssh_key_file, sanitize_filename, InvalidFileTypeError, FileSizeTooLargeError, EmptyFileError, ExternalServiceError, AuthenticationError
 from api.utils.email_util import send_user_status_update_active_user_email, \
-    send_user_status_update_suspended_user_email, send_user_status_change_email
+    send_user_status_update_suspended_user_email, send_user_status_change_email, \
+    send_welcome_email, build_welcome_email_draft, get_welcome_email_cc
 from api.utils.member_util import determine_initial_status, notify_new_member
 from api.utils.member_log_util import record_member_change, role_name, org_names_csv
+from api.utils.dps_token_util import get_or_create_dps_token
 from api.models.organization_membership import OrganizationMembership
 from api.models.member_log import MemberLog
 from api.models.member_log_change import MemberLogChange
@@ -75,6 +77,52 @@ class Member(Resource):
         return result
 
 
+def _member_update_access(key):
+    """Who may update the member record for username `key`.
+
+    A member may only update their own record. Admins, and the trusted
+    service-to-service callers (CAS secret key / DPS token), may update any
+    member.
+
+    Roles are narrower: only an admin member or the CAS secret key may assign
+    them. The DPS machine token may not, because it is present on DPS workers,
+    where it is far more exposed than the CAS secret, and DPS has no reason to
+    change anyone's role.
+
+    Returns (allowed, can_assign_roles)."""
+    authorized_user = get_authorized_user()
+    is_admin_member = authorized_user is not None and authorized_user.role_id == Role.ROLE_ADMIN
+    is_self = authorized_user is not None and authorized_user.username == key
+    service_request = is_service_request()
+
+    allowed = service_request or is_admin_member or is_self
+    can_assign_roles = is_admin_member or (service_request and not is_dps_service_request())
+    return allowed, can_assign_roles
+
+
+def _requested_role_id(req_data, member, can_assign_roles):
+    """Resolve the role a member update should leave `member` with.
+
+    Roles are assigned by admins only; a non-admin can never change a role,
+    including their own. A request that merely echoes the current role back is
+    tolerated so clients can PUT a whole member object.
+
+    Returns (role_id, None) on success or (None, error_response)."""
+    if req_data.get("role_id") is None:
+        return member.role_id, None
+    try:
+        new_role_id = int(req_data["role_id"])
+    except (TypeError, ValueError):
+        return None, err_response("role_id must be an integer.")
+    if new_role_id == member.role_id:
+        return new_role_id, None
+    if not can_assign_roles:
+        return None, err_response("Only an admin can change a member's role.", status.HTTP_403_FORBIDDEN)
+    if new_role_id not in (Role.ROLE_GUEST, Role.ROLE_MEMBER, Role.ROLE_ADMIN):
+        return None, err_response("role_id is not a valid role.")
+    return new_role_id, None
+
+
 @ns.route('/<string:key>')
 class Member(Resource):
 
@@ -107,14 +155,17 @@ class Member(Resource):
         result = json.loads(member_schema.dumps(member))
 
         # If the request originates from the logged-in user or DPS worker,
-        # include additional profile information belonging to the user
-        if valid_dps_request() or member.username == key:
-            pgt_ticket = db.session \
-                .query(MemberSession_db) \
-                .with_entities(MemberSession_db.session_key) \
-                .filter_by(member_id=member_id) \
-                .order_by(MemberSession_db.id.desc()) \
-                .first()
+        # include additional profile information belonging to the user. The
+        # comparison must be against the *authenticated caller*, never the
+        # looked-up row.
+        is_dps_request = valid_dps_request()
+        include_private = is_dps_request
+        if not include_private:
+            authorized_user = get_authorized_user()
+            include_private = authorized_user is not None and authorized_user.username == member.username
+
+        if include_private:
+            member_email = member.email
 
             cols = [
                 Member_db.public_ssh_key_name,
@@ -124,13 +175,24 @@ class Member(Resource):
             member = db.session \
                 .query(Member_db) \
                 .with_entities(*cols) \
-                .filter_by(username=member.username) \
+                .filter_by(username=key) \
                 .first()
 
-            member_session_schema = MemberSessionSchema()
-            pgt_result = json.loads(member_session_schema.dumps(pgt_ticket))
             member_ssh_info_result = json.loads(member_schema.dumps(member))
-            result = json.loads(json.dumps(dict(result.items() | pgt_result.items() | member_ssh_info_result.items())))
+            result = json.loads(json.dumps(dict(result.items() | member_ssh_info_result.items())))
+
+            if is_dps_request:
+                # A DPS worker is bootstrapping a job for this user. Hand it the
+                # user's system-issued DPS token (a long-lived personal access
+                # token, reused across jobs and rolled over by the API) rather
+                # than the user's latest interactive session token, which is a
+                # short-lived Keycloak JWT that would expire before the job runs.
+                result['session_key'] = get_or_create_dps_token(member_email)
+            # Nobody else is given a session_key, not even the member reading
+            # their own record: the stored session is a Keycloak JWT, and
+            # returning it would let a weaker credential (a DPS job token, a
+            # personal access token, an expired JWT inside the grace window)
+            # be traded for one that can mint personal access tokens.
 
         result['organizations'] = get_member_organizations(member_id)
 
@@ -255,10 +317,18 @@ class Member(Resource):
         if not isinstance(req_data, dict):
             return err_response("Valid JSON body object required.")
 
+        allowed, can_assign_roles = _member_update_access(key)
+        if not allowed:
+            return err_response("You are not authorized to update this member.", status.HTTP_403_FORBIDDEN)
+
         member = db.session.query(Member_db).filter_by(username=key).first()
 
         if member is None:
             return err_response(msg="No member found with username " + key)
+
+        new_role_id, role_error = _requested_role_id(req_data, member, can_assign_roles)
+        if role_error is not None:
+            return role_error
 
         email = req_data.get("email", member.email)
         if email != member.email:
@@ -275,7 +345,7 @@ class Member(Resource):
             member.public_ssh_key_modified_date = datetime.utcnow()
         member.public_ssh_key = req_data.get("public_ssh_key", member.public_ssh_key)
         member.public_ssh_key_name = req_data.get("public_ssh_key_name", member.public_ssh_key_name)
-        member.role_id = req_data.get("role_id", member.role_id)
+        member.role_id = new_role_id
         try:
             db.session.commit()
         except Exception as e:
@@ -367,12 +437,15 @@ class MemberReview(Resource):
         in a single action, recording an audit entry (member_log) for each
         changed dimension. Any field omitted is left unchanged; a single
         (optional) comment is stored on every entry written this call.
+        (The welcome email is a separate action: see /<key>/welcome-email.)
 
         Format of JSON to post:
         {
             "status": "active",
             "role_id": 2,
             "organization_ids": [1, 2],
+            "invited_to_slack": true,
+            "added_to_mailing_list": true,
             "comment": "Approved after review"
         }
         """
@@ -459,6 +532,92 @@ class MemberReview(Resource):
         return result
 
 
+@ns.route('/<string:key>/welcome-email')
+class MemberWelcomeEmail(Resource):
+
+    @api.doc(security='ApiKeyAuth')
+    @login_required(role=Role.ROLE_ADMIN)
+    def get(self, key):
+        """
+        Admin: the default welcome email for a member — from, to, cc, and an
+        editable subject and plain-text body — for preview before POSTing it.
+        """
+        member = db.session.query(Member_db).filter_by(username=key).first()
+        if member is None:
+            return err_response(msg="No member found with username " + key,
+                                code=status.HTTP_404_NOT_FOUND)
+        if not member.email:
+            return err_response("Member has no email address on file.")
+        return build_welcome_email_draft(member, proxied_url(request))
+
+    @api.doc(security='ApiKeyAuth')
+    @login_required(role=Role.ROLE_ADMIN)
+    def post(self, key):
+        """
+        Admin: send the welcome email (getting-started guide: Hub login, docs,
+        Slack invite, mailing list) to a member, CC'ing support. The subject
+        and plain-text body — normally the GET draft, possibly edited — are
+        sent as-is (the HTML part is generated from the text). A successful
+        send marks the member invited_to_slack (the email carries the invite)
+        and records 'Welcome Email' in the member log. SMTP failure -> 502.
+
+        Format of JSON to post:
+        {
+            "subject": "Welcome to MAAP: your account has been activated",
+            "body": "Hi Joe, ...",
+            "comment": "optional audit note"
+        }
+        """
+        req_data = request.get_json(silent=True)
+        if not isinstance(req_data, dict):
+            return err_response("Valid JSON body object required.")
+
+        member = db.session.query(Member_db).filter_by(username=key).first()
+        if member is None:
+            return err_response(msg="No member found with username " + key,
+                                code=status.HTTP_404_NOT_FOUND)
+        if not member.email:
+            return err_response("Cannot send a welcome email: member has no email address on file.")
+
+        admin = get_authorized_user()
+        if admin is None:
+            return err_response(msg="Could not identify the acting admin.",
+                                code=status.HTTP_401_UNAUTHORIZED)
+
+        subject = (req_data.get("subject") or "").strip()
+        body = req_data.get("body") or ""
+        if not subject or not body.strip():
+            return err_response("Subject and body are required.")
+        comment = req_data.get("comment") or None
+
+        try:
+            send_welcome_email(member, proxied_url(request), subject=subject, body=body)
+        except Exception as e:
+            app.logger.exception("Failed to send welcome email to %s (%s)", member.email, member.username)
+            return err_response("The welcome email could not be sent: " + (str(e) or e.__class__.__name__),
+                                code=status.HTTP_502_BAD_GATEWAY)
+
+        record_member_change(member.id, admin.id, MemberLogChange.CHANGE_WELCOME_EMAIL,
+                             None, "Sent to " + member.email, comment)
+        if not member.invited_to_slack:
+            member.invited_to_slack = True
+            record_member_change(member.id, admin.id, MemberLogChange.CHANGE_SLACK,
+                                 "No", "Yes", comment)
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Failed to record welcome email for member %s", member.id)
+            raise
+
+        return {
+            "sent": True,
+            "to": member.email,
+            "cc": get_welcome_email_cc(),
+            "invited_to_slack": True,
+        }
+
+
 @ns.route('/<string:key>/log')
 class MemberLogList(Resource):
 
@@ -525,18 +684,10 @@ class Self(Resource):
             .filter_by(username=authorized_user.username) \
             .first()
 
-        pgt_ticket = db.session \
-            .query(MemberSession_db) \
-            .with_entities(MemberSession_db.session_key) \
-            .filter_by(member_id=member.id) \
-            .order_by(MemberSession_db.id.desc()) \
-            .first()
-
-        member_session_schema = MemberSessionSchema()
+        # The stored session credential (session_key) is deliberately not
+        # returned here; see the note in GET /members/<username>.
         member_schema = MemberSchema()
-        pgt_result = json.loads(member_session_schema.dumps(pgt_ticket))
-        member_result = json.loads(member_schema.dumps(member))
-        result = json.loads(json.dumps(dict(member_result.items() | pgt_result.items())))
+        result = json.loads(member_schema.dumps(member))
 
         if 'proxy-ticket' in request.headers or 'cpticket' in request.headers:
             result['organizations'] = get_member_organizations(member.id)
@@ -971,7 +1122,9 @@ def now_utc() -> float:
     return datetime.now(timezone.utc).timestamp() * 1000
 
 
-@cached(TLRUCache(ttu=creds_expiration_utc, timer=now_utc, maxsize=128))
+# lock= makes the shared cache safe under threaded gunicorn workers (gthread);
+# without it, concurrent expiry/insert from two request threads can corrupt it.
+@cached(TLRUCache(ttu=creds_expiration_utc, timer=now_utc, maxsize=128), lock=threading.RLock())
 def get_edc_credentials(endpoint_uri, user_id):
     """Get EDC credentials for a user from an endpoint.
 
@@ -979,7 +1132,14 @@ def get_edc_credentials(endpoint_uri, user_id):
     credentials are valid to avoid unnecessary generation of new credentials and
     to minimize load on the endpoint, while also ensuring reasonable "freshness".
     """
+    endpoint = parse.unquote(endpoint_uri)
     urs_token = get_urs_token(user_id)
+
+    if not urs_token:
+        log.warning(f"No EDL token on file for member {user_id}; cannot request credentials from {endpoint}")
+        raise AuthenticationError(
+            "No Earthdata Login token is linked to this MAAP account. "
+            "Sign in to the MAAP ADE to link your Earthdata Login, then retry.")
 
     s = requests.Session()
 
@@ -990,8 +1150,28 @@ def get_edc_credentials(endpoint_uri, user_id):
         }
     )
 
-    endpoint = parse.unquote(endpoint_uri)
     edl_response = s.get(endpoint, allow_redirects=False)
+
+    # The DAAC redirects to the EDL login page rather than returning 401 when
+    # the bearer token is missing, expired or revoked. Report that as an auth
+    # failure instead of letting the HTML body surface as a 503 below.
+    if 300 <= edl_response.status_code < 400:
+        log.warning(f"EDL credentials request for endpoint {endpoint} was redirected to "
+                    f"{edl_response.headers.get('Location')}: the stored Earthdata Login token was rejected")
+        raise AuthenticationError(
+            "Earthdata Login rejected the stored token. "
+            "Sign in to the MAAP ADE again to refresh your Earthdata Login, then retry.")
+
+    if edl_response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
+        # Typically an unaccepted DAAC EULA or an application the user has not
+        # authorized. Pass EDL's explanation through with the matching status.
+        try:
+            detail = edl_response.json().get("error_description") or edl_response.text[:200]
+        except ValueError:
+            detail = edl_response.text[:200]
+        log.warning(f"EDL credentials request denied with status {edl_response.status_code} for endpoint {endpoint}: {detail}")
+        exc = AuthenticationError if edl_response.status_code == status.HTTP_401_UNAUTHORIZED else Forbidden
+        raise exc(f"Earthdata Login denied access to {endpoint}: {detail}")
 
     if not edl_response.ok:
         log.error(f"EDL credentials request failed with status {edl_response.status_code} for endpoint {endpoint}: {edl_response.text}")
